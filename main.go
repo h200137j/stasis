@@ -13,6 +13,7 @@ import (
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"stasis/internal/app"
+	"stasis/internal/autostart"
 	"stasis/internal/tray"
 )
 
@@ -37,6 +38,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "stasis must run as root (SIGSTOP/SIGKILL on arbitrary PIDs requires it).")
 		fmt.Fprintln(os.Stderr, "Relaunch with: sudo -E ./stasis")
 		os.Exit(1)
+	}
+
+	// First successful run installs a login autostart entry so the user
+	// doesn't need a separate setup step; a marker file makes this a
+	// no-op on every later run.
+	if err := autostart.EnsureInstalled(); err != nil {
+		fmt.Fprintln(os.Stderr, "autostart: not installed:", err)
 	}
 
 	limitBytes := uint64(*limitGB * 1024 * 1024 * 1024)

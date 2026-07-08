@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=stasis
+Comment=Memory monitor that pauses runaway processes
+Exec=sudo -E /opt/stasis/stasis
+Icon=/opt/stasis/appicon.png
+Terminal=false
+Categories=Utility;System;Monitor;

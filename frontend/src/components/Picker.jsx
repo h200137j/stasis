@@ -1,6 +1,7 @@
 import {useEffect, useMemo, useState} from 'react';
 import {DefaultTrackNames, ListProcesses, StartMonitoring} from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
+import {ArrowLeft, Check, Play, Refresh, Search} from './icons';
 
 export default function Picker({onStarted}) {
     const [processes, setProcesses] = useState([]);
@@ -40,48 +41,77 @@ export default function Picker({onStarted}) {
         return processes.filter(p => p.Name.toLowerCase().includes(q) || String(p.PID).includes(q));
     }, [processes, filter]);
 
+    const maxRss = useMemo(() => visible.reduce((m, p) => Math.max(m, p.RSS), 1), [visible]);
+
     const start = () => {
         StartMonitoring(Array.from(selected)).then(() => onStarted());
     };
 
     return (
         <div className="picker">
-            <div className="picker-toolbar">
+            <header className="topbar">
+                <div className="brand">
+                    <button className="icon-btn ghost" title="Back" onClick={onStarted}><ArrowLeft/></button>
+                    <div>
+                        <h1>Add processes</h1>
+                        <div className="brand-sub">select what to keep in stasis</div>
+                    </div>
+                </div>
+                <div className="topbar-right">
+                    <button className="btn" onClick={load}><Refresh/> Rescan</button>
+                    <button className="btn primary" disabled={selected.size === 0} onClick={start}>
+                        <Play/> Start monitoring
+                        {selected.size > 0 && <span className="btn-badge">{selected.size}</span>}
+                    </button>
+                </div>
+            </header>
+
+            <div className="search-wrap">
+                <Search/>
                 <input
-                    className="filter-input"
+                    className="search-input"
                     placeholder="Filter by name or PID…"
                     value={filter}
                     onChange={e => setFilter(e.target.value)}
                     autoFocus
                 />
-                <button onClick={load}>Rescan</button>
-                <button className="primary" disabled={selected.size === 0} onClick={start}>
-                    Start Monitoring ({selected.size})
-                </button>
+                {filter && <button className="clear-btn" onClick={() => setFilter('')}>Clear</button>}
             </div>
+
             {loading ? (
-                <div className="empty">Scanning processes…</div>
-            ) : (
-                <table className="process-table">
-                    <thead>
-                    <tr>
-                        <th></th>
-                        <th>Name</th>
-                        <th>PID</th>
-                        <th>Memory</th>
-                    </tr>
-                    </thead>
-                    <tbody>
-                    {visible.map(p => (
-                        <tr key={p.PID} onClick={() => toggle(p.PID)} className={selected.has(p.PID) ? 'row-selected' : ''}>
-                            <td><input type="checkbox" checked={selected.has(p.PID)} onChange={() => toggle(p.PID)}/></td>
-                            <td>{p.Name}</td>
-                            <td>{p.PID}</td>
-                            <td>{humanize(p.RSS)}</td>
-                        </tr>
+                <div className="scan-list">
+                    {Array.from({length: 7}).map((_, i) => (
+                        <div className="skeleton-row" key={i} style={{animationDelay: `${i * 70}ms`}}/>
                     ))}
-                    </tbody>
-                </table>
+                </div>
+            ) : visible.length === 0 ? (
+                <div className="empty">
+                    <div className="empty-title">No matching processes</div>
+                    <div className="empty-sub">Try a different name or PID.</div>
+                </div>
+            ) : (
+                <div className="pick-list">
+                    {visible.map((p, i) => {
+                        const on = selected.has(p.PID);
+                        const frac = Math.min(1, p.RSS / maxRss);
+                        return (
+                            <div
+                                key={p.PID}
+                                className={`pick ${on ? 'on' : ''}`}
+                                onClick={() => toggle(p.PID)}
+                                style={{animationDelay: `${Math.min(i, 20) * 22}ms`}}
+                            >
+                                <div className={`check ${on ? 'on' : ''}`}>{on && <Check width={13} height={13}/>}</div>
+                                <div className="pick-name" title={p.Name}>{p.Name}</div>
+                                <div className="pick-pid">PID {p.PID}</div>
+                                <div className="pick-mem">
+                                    <div className="pick-bar"><div className="pick-bar-fill" style={{width: `${frac * 100}%`}}/></div>
+                                    <span>{humanize(p.RSS)}</span>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
             )}
         </div>
     );

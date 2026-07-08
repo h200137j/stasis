@@ -2,6 +2,7 @@ import {useEffect, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {Continue, IgnoreFor, Kill} from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
+import {Alert, Clock, Play, Skull} from './icons';
 
 export default function AlertModal() {
     const [queue, setQueue] = useState([]);
@@ -15,37 +16,57 @@ export default function AlertModal() {
     if (queue.length === 0) return null;
     const alert = queue[0];
     const dismiss = () => setQueue(prev => prev.slice(1));
-
-    const act = (fn) => {
-        fn(alert.PID).then(dismiss);
-    };
+    const act = (fn) => fn(alert.PID).then(dismiss);
 
     const isSystem = alert.Reason === 'system-limit';
+    const overBy = alert.Usage > alert.Limit ? alert.Usage - alert.Limit : 0;
 
     return (
         <div className="alert-overlay">
-            <div className="alert-box">
-                <h2>{isSystem ? 'System memory pressure' : 'Memory threshold exceeded'}</h2>
+            <div className="alert-box" key={alert.PID + '-' + alert.Usage}>
+                <div className="alert-glyph"><Alert width={26} height={26}/></div>
+                <div className="alert-kicker">{isSystem ? 'System memory pressure' : 'Threshold exceeded'}</div>
+                <h2>
+                    <span className="alert-proc">{alert.Name}</span> was paused
+                </h2>
                 <p>
                     {isSystem ? (
                         <>
-                            Total system memory usage passed the safe ceiling of {humanize(alert.Limit)}.
-                            <strong> {alert.Name}</strong> (PID {alert.PID}, using {humanize(alert.Usage)}) was
-                            paused (SIGSTOP) to stop it growing further, ahead of the Linux OOM killer.
+                            Total system memory passed the safe ceiling of <b>{humanize(alert.Limit)}</b>.
+                            <span className="alert-proc-inline"> {alert.Name}</span> (PID {alert.PID}) was using{' '}
+                            <b>{humanize(alert.Usage)}</b> and got a <code>SIGSTOP</code> to arrest its growth
+                            before the kernel OOM killer steps in.
                         </>
                     ) : (
                         <>
-                            <strong>{alert.Name}</strong> (PID {alert.PID}) is using {humanize(alert.Usage)},
-                            over the {humanize(alert.Limit)} threshold. The process has been paused (SIGSTOP).
+                            <span className="alert-proc-inline">{alert.Name}</span> (PID {alert.PID}) hit{' '}
+                            <b>{humanize(alert.Usage)}</b>, over the <b>{humanize(alert.Limit)}</b> limit
+                            {overBy > 0 && <> by {humanize(overBy)}</>}. It has been paused (<code>SIGSTOP</code>).
                         </>
                     )}
                 </p>
-                <div className="alert-actions">
-                    <button onClick={() => act(Continue)}>Continue</button>
-                    <button onClick={() => act(Kill)}>Kill</button>
-                    <button onClick={() => act(IgnoreFor)}>Ignore for 5 minutes</button>
+
+                <div className="alert-stats">
+                    <div className="alert-stat">
+                        <span>Using</span><b>{humanize(alert.Usage)}</b>
+                    </div>
+                    <div className="alert-stat">
+                        <span>Limit</span><b>{humanize(alert.Limit)}</b>
+                    </div>
+                    <div className="alert-stat danger">
+                        <span>Over by</span><b>{humanize(overBy)}</b>
+                    </div>
                 </div>
-                {queue.length > 1 && <div className="alert-queue-note">{queue.length - 1} more alert(s) queued</div>}
+
+                <div className="alert-actions">
+                    <button className="btn primary" onClick={() => act(Continue)}><Play/> Resume</button>
+                    <button className="btn" onClick={() => act(IgnoreFor)}><Clock/> Snooze 5 min</button>
+                    <button className="btn danger" onClick={() => act(Kill)}><Skull/> Kill</button>
+                </div>
+
+                {queue.length > 1 && (
+                    <div className="alert-queue-note">{queue.length - 1} more alert{queue.length > 2 ? 's' : ''} queued</div>
+                )}
             </div>
         </div>
     );

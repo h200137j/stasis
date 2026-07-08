@@ -12,9 +12,12 @@ function App() {
 
     return (
         <div id="App">
-            {view === 'picker'
-                ? <Picker onStarted={() => setView('dashboard')}/>
-                : <Dashboard onAddMore={() => setView('picker')}/>}
+            <div className="app-bg" aria-hidden="true"/>
+            <div className="view" key={view}>
+                {view === 'picker'
+                    ? <Picker onStarted={() => setView('dashboard')}/>
+                    : <Dashboard onAddMore={() => setView('picker')}/>}
+            </div>
             <AlertModal/>
         </div>
     );

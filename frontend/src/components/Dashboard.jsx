@@ -1,6 +1,7 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {
+    CapMemoryGB,
     Continue,
     GetLimitBytes,
     GetSystemLimitBytes,
@@ -10,18 +11,29 @@ import {
     IgnoreFor,
     Kill,
     PollIntervalSeconds,
+    UncapMemory,
 } from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
 import {useCountUp} from '../hooks';
 import {AreaChart, Gauge, Sparkline} from './charts';
-import {Activity, Chip, Clock, Pause, Play, Plus, Skull} from './icons';
+import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Skull, Unlock} from './icons';
 
 const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
 
 function statusOf(t) {
+    if (t.Capped) return {key: 'capped', label: `Capped @ ${(t.CapBytes / GIB).toFixed(1)} GiB`};
     if (t.Paused) return {key: 'paused', label: 'Paused'};
     if (t.IgnoreUntil && new Date(t.IgnoreUntil) > new Date()) return {key: 'ignoring', label: 'Snoozed'};
     return {key: 'tracking', label: 'Live'};
+}
+
+function promptCapGB(currentBytes) {
+    const suggested = Math.max(1, Math.ceil(currentBytes / GIB) + 1);
+    const input = window.prompt('Cap memory at how many GiB? Process keeps running; the kernel bounds it.', suggested);
+    if (input === null) return null;
+    const gb = parseFloat(input);
+    return Number.isFinite(gb) && gb > 0 ? gb : null;
 }
 
 // AnimatedBytes eases a byte figure and renders it as split value/unit so the
@@ -50,10 +62,11 @@ function Kpi({icon, label, value, tone = '', delay = 0}) {
     );
 }
 
-function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze}) {
+function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze, onCap, onUncap}) {
     const st = statusOf(t);
     const rss = t.Info.RSS;
-    const frac = limit > 0 ? Math.min(1, rss / limit) : 0;
+    const effectiveLimit = t.Capped ? t.CapBytes : limit;
+    const frac = effectiveLimit > 0 ? Math.min(1, rss / effectiveLimit) : 0;
     const barTone = frac >= 0.9 ? 'danger' : frac >= 0.75 ? 'warn' : 'ok';
     const sparkColor = st.key === 'paused' ? '#fb7185' : barTone === 'danger' ? '#ef4444' : barTone === 'warn' ? '#fbbf24' : '#22d3ee';
     return (
@@ -74,7 +87,7 @@ function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze}) {
             </div>
 
             <div className="proc-spark">
-                <Sparkline data={history} color={sparkColor} ceiling={limit}/>
+                <Sparkline data={history} color={sparkColor} ceiling={effectiveLimit}/>
             </div>
 
             <div className={`proc-status ${st.key}`}>{st.label}</div>
@@ -85,6 +98,15 @@ function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze}) {
                         <Play/>
                     </button>
                 )}
+                {t.Capped ? (
+                    <button className="icon-btn" title="Remove memory cap" onClick={() => onUncap(t.Info.PID)}>
+                        <Unlock/>
+                    </button>
+                ) : (
+                    <button className="icon-btn" title="Cap memory (keeps running, bounded)" onClick={() => onCap(t.Info.PID, t.Info.RSS)}>
+                        <Cap/>
+                    </button>
+                )}
                 <button className="icon-btn" title="Snooze 5 min" onClick={() => onSnooze(t.Info.PID)}>
                     <Clock/>
                 </button>
@@ -92,6 +114,89 @@ function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze}) {
                     <Skull/>
                 </button>
             </div>
+        </div>
+    );
+}
+
+// groupStatus picks the single worst-case status across a group's
+// instances to summarize in the collapsed row (paused is most urgent).
+function groupStatus(items) {
+    if (items.some(t => t.Paused)) return {key: 'paused', label: `Paused (${items.filter(t => t.Paused).length})`};
+    if (items.some(t => t.Capped)) return {key: 'capped', label: `Capped (${items.filter(t => t.Capped).length})`};
+    if (items.some(t => t.IgnoreUntil && new Date(t.IgnoreUntil) > new Date())) {
+        return {key: 'ignoring', label: 'Snoozed'};
+    }
+    return {key: 'tracking', label: 'Live'};
+}
+
+function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCap, onUncap}) {
+    const st = groupStatus(group.items);
+    const rss = group.totalRSS;
+    const frac = limit > 0 ? Math.min(1, rss / limit) : 0;
+    const barTone = frac >= 0.9 ? 'danger' : frac >= 0.75 ? 'warn' : 'ok';
+    const sparkColor = barTone === 'danger' ? '#ef4444' : barTone === 'warn' ? '#fbbf24' : '#22d3ee';
+    const anyPaused = group.items.some(t => t.Paused);
+
+    return (
+        <div className="proc-group">
+            <div className={`proc ${st.key === 'paused' ? 'is-paused' : ''}`} style={{animationDelay: `${60 + index * 45}ms`}}>
+                <div className="proc-id proc-id-group" onClick={onToggleExpand}>
+                    <button className="icon-btn ghost chevron" title={expanded ? 'Collapse' : 'Expand'}>
+                        <Chevron className={expanded ? 'rot90' : ''}/>
+                    </button>
+                    <span className={`dot ${st.key}`}/>
+                    <div className="proc-name-wrap">
+                        <div className="proc-name" title={group.name}>{group.name}</div>
+                        <div className="proc-pid">{group.items.length} {group.items.length === 1 ? 'process' : 'processes'}</div>
+                    </div>
+                </div>
+
+                <div className="proc-meter">
+                    <div className="proc-mem"><AnimatedBytes bytes={rss}/></div>
+                    <div className="meter">
+                        <div className={`meter-fill ${barTone}`} style={{width: `${frac * 100}%`}}/>
+                    </div>
+                </div>
+
+                <div className="proc-spark">
+                    <Sparkline data={history} color={sparkColor} ceiling={limit}/>
+                </div>
+
+                <div className={`proc-status ${st.key}`}>{st.label}</div>
+
+                <div className="proc-actions">
+                    {anyPaused && (
+                        <button className="icon-btn ok" title="Resume all" onClick={() => group.items.filter(t => t.Paused).forEach(t => onResume(t.Info.PID))}>
+                            <Play/>
+                        </button>
+                    )}
+                    <button className="icon-btn" title="Snooze all 5 min" onClick={() => group.items.forEach(t => onSnooze(t.Info.PID))}>
+                        <Clock/>
+                    </button>
+                    <button className="icon-btn danger" title="Kill all" onClick={() => group.items.forEach(t => onKill(t.Info.PID))}>
+                        <Skull/>
+                    </button>
+                </div>
+            </div>
+
+            {expanded && (
+                <div className="proc-group-children">
+                    {group.items.map((t, i) => (
+                        <ProcessRow
+                            key={t.Info.PID}
+                            t={t}
+                            index={i}
+                            limit={limit}
+                            history={history}
+                            onResume={onResume}
+                            onKill={onKill}
+                            onSnooze={onSnooze}
+                            onCap={onCap}
+                            onUncap={onUncap}
+                        />
+                    ))}
+                </div>
+            )}
         </div>
     );
 }
@@ -106,6 +211,13 @@ export default function Dashboard({onAddMore}) {
     const [sysHistory, setSysHistory] = useState([]);
     const procHistory = useRef({}); // pid -> number[]
     const [, forceTick] = useState(0);
+    const [expanded, setExpanded] = useState(new Set());
+    const toggleExpand = (key) => setExpanded(prev => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+    });
 
     useEffect(() => {
         GetTracked().then(applyTracked);
@@ -149,8 +261,41 @@ export default function Dashboard({onAddMore}) {
     }, []);
 
     const act = (fn) => (pid) => fn(pid);
+    const handleCap = (pid, currentBytes) => {
+        const gb = promptCapGB(currentBytes);
+        if (gb !== null) CapMemoryGB(pid, gb);
+    };
+    const handleUncap = (pid) => UncapMemory(pid);
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
+
+    // Roll every instance of a name (27 "code" processes, say) into one
+    // row with a combined total, instead of making the user pick through
+    // each PID individually.
+    const groups = useMemo(() => {
+        const byName = new Map();
+        for (const t of tracked) {
+            const key = t.Info.Name.toLowerCase();
+            const g = byName.get(key) || {name: t.Info.Name, totalRSS: 0, items: []};
+            g.totalRSS += t.Info.RSS;
+            g.items.push(t);
+            byName.set(key, g);
+        }
+        return Array.from(byName.values()).sort((a, b) => b.totalRSS - a.totalRSS);
+    }, [tracked]);
+
+    const groupHistory = (group) => {
+        const h = procHistory.current;
+        const arrays = group.items.map(t => h[t.Info.PID] || []);
+        const len = Math.max(0, ...arrays.map(a => a.length));
+        const out = [];
+        for (let i = 0; i < len; i++) {
+            let sum = 0;
+            for (const a of arrays) sum += a[a.length - len + i] || 0;
+            out.push(sum);
+        }
+        return out;
+    };
 
     return (
         <div className="dashboard">
@@ -212,7 +357,7 @@ export default function Dashboard({onAddMore}) {
             <section className="proc-section">
                 <div className="section-head">
                     <h2>Monitored processes</h2>
-                    <span className="count-badge">{tracked.length}</span>
+                    <span className="count-badge">{groups.length}</span>
                 </div>
 
                 {tracked.length === 0 ? (
@@ -227,18 +372,25 @@ export default function Dashboard({onAddMore}) {
                         <div className="proc-list-head">
                             <span>Process</span><span>Memory / limit</span><span>Trend</span><span>Status</span><span/>
                         </div>
-                        {tracked.map((t, i) => (
-                            <ProcessRow
-                                key={t.Info.PID}
-                                t={t}
-                                index={i}
-                                limit={limit}
-                                history={procHistory.current[t.Info.PID] || []}
-                                onResume={act(Continue)}
-                                onKill={act(Kill)}
-                                onSnooze={act(IgnoreFor)}
-                            />
-                        ))}
+                        {groups.map((g, i) => {
+                            const key = g.name.toLowerCase();
+                            return (
+                                <GroupRow
+                                    key={key}
+                                    group={g}
+                                    index={i}
+                                    limit={limit}
+                                    expanded={expanded.has(key)}
+                                    onToggleExpand={() => toggleExpand(key)}
+                                    history={groupHistory(g)}
+                                    onResume={act(Continue)}
+                                    onKill={act(Kill)}
+                                    onSnooze={act(IgnoreFor)}
+                                    onCap={handleCap}
+                                    onUncap={handleUncap}
+                                />
+                            );
+                        })}
                     </div>
                 )}
             </section>

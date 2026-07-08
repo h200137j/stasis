@@ -7,10 +7,12 @@ package app
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"stasis/internal/config"
 	"stasis/internal/procutil"
 	"stasis/internal/tracker"
 	"stasis/internal/tray"
@@ -21,9 +23,10 @@ const (
 	ignoreForTime = 5 * time.Minute
 )
 
-// defaultTrackNames lists process names auto-selected for tracking when the
-// picker loads, case-insensitive substring match against procutil.Info.Name.
-var defaultTrackNames = []string{"mysqld", "mariadbd", "mysql"}
+// defaultWatchedNames seeds the watched-name set on first run (no config
+// file yet). After that, the persisted config is the source of truth —
+// the user can uncheck these in the picker like anything else.
+var defaultWatchedNames = []string{"mysqld", "mariadbd", "mysql"}
 
 // App is bound to the Wails frontend: every exported method is callable
 // from JS, and ctx (once startup runs) lets it emit events back to it.
@@ -32,6 +35,9 @@ type App struct {
 	tracker     *tracker.Tracker
 	limit       uint64
 	systemTotal uint64
+
+	namesMu      sync.Mutex
+	watchedNames map[string]bool // lowercased exact process names
 }
 
 // New creates an App with the given per-process memory threshold and
@@ -50,33 +56,94 @@ func New(limitBytes, reserveBytes uint64) *App {
 			t.SystemLimit = total - reserveBytes
 		}
 	}
-	return &App{tracker: t, limit: limitBytes, systemTotal: total}
+	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool)}
 }
 
-// Startup is a Wails lifecycle hook: it stores ctx, immediately tracks any
-// already-running default-matched processes (so monitoring is on before the
-// user ever opens the window), and starts the poll ticker. Runs once,
-// before the frontend is shown.
+// Startup is a Wails lifecycle hook: it loads the persisted watched-name
+// list (seeding it on first run), immediately tracks any already-running
+// processes that match (so monitoring is on before the user ever opens the
+// window), and starts the poll ticker. Runs once, before the frontend is
+// shown.
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
-	a.autoTrackDefaults()
+
+	names := defaultWatchedNames
+	if cfg, err := config.Load(); err == nil && len(cfg.WatchedNames) > 0 {
+		names = cfg.WatchedNames
+	}
+	a.namesMu.Lock()
+	for _, n := range names {
+		a.watchedNames[strings.ToLower(n)] = true
+	}
+	a.namesMu.Unlock()
+
+	a.autoTrackWatched()
 	go a.pollLoop()
 }
 
-// autoTrackDefaults scans running processes and starts tracking any that
-// match defaultTrackNames and aren't already tracked. Called on startup and
-// periodically from pollLoop so monitoring stays on even if the matched
-// process (e.g. mysqld) restarts under a new PID later.
-func (a *App) autoTrackDefaults() {
+// autoTrackWatched scans running processes and starts tracking any whose
+// name (case-insensitive, exact) is in the watched set and aren't already
+// tracked. Called on startup and periodically from pollLoop so monitoring
+// stays on even if a watched process (e.g. mysqld) restarts under a new
+// PID later.
+func (a *App) autoTrackWatched() {
 	infos, err := procutil.ListProcesses()
 	if err != nil {
 		return
 	}
+	a.namesMu.Lock()
+	defer a.namesMu.Unlock()
 	for _, info := range infos {
-		if a.IsDefaultTracked(info.Name) {
+		if a.watchedNames[strings.ToLower(info.Name)] {
 			a.tracker.Add(info)
 		}
 	}
+}
+
+// GetWatchedNames returns the set of process names currently being
+// watched, i.e. auto-tracked whenever a matching process is running.
+func (a *App) GetWatchedNames() []string {
+	a.namesMu.Lock()
+	defer a.namesMu.Unlock()
+	out := make([]string, 0, len(a.watchedNames))
+	for n := range a.watchedNames {
+		out = append(out, n)
+	}
+	return out
+}
+
+// SetWatchedNames replaces the watched-name set, persists it, stops
+// tracking (resuming/uncapping first) any currently-tracked process whose
+// name was removed, and immediately starts tracking any currently-running
+// process matching a newly added name.
+func (a *App) SetWatchedNames(names []string) error {
+	next := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n = strings.ToLower(strings.TrimSpace(n)); n != "" {
+			next[n] = true
+		}
+	}
+
+	a.namesMu.Lock()
+	removed := make([]string, 0)
+	for n := range a.watchedNames {
+		if !next[n] {
+			removed = append(removed, n)
+		}
+	}
+	a.watchedNames = next
+	a.namesMu.Unlock()
+
+	for _, n := range removed {
+		a.tracker.RemoveByName(n)
+	}
+	a.autoTrackWatched()
+
+	list := make([]string, 0, len(next))
+	for n := range next {
+		list = append(list, n)
+	}
+	return config.Save(config.Config{WatchedNames: list})
 }
 
 // Shutdown is a Wails lifecycle hook: it resumes every paused process so
@@ -88,17 +155,17 @@ func (a *App) Shutdown(ctx context.Context) {
 }
 
 // autoTrackRescanEvery controls how often pollLoop rescans for new
-// default-matched processes (e.g. mysqld restarting under a new PID),
-// relative to pollInterval. RSS refresh for already-tracked PIDs still
-// happens every tick; this is just the cheaper "did a default process
-// reappear" check, done less often since it's a full process-list scan.
+// watched-name matches (e.g. mysqld restarting under a new PID), relative
+// to pollInterval. RSS refresh for already-tracked PIDs still happens
+// every tick; this is just the cheaper "did a watched process reappear"
+// check, done less often since it's a full process-list scan.
 const autoTrackRescanEvery = 5
 
 // pollLoop re-reads tracked-process memory every pollInterval and pushes
 // the result to the frontend, replacing the TUI's tick->refresh->re-tick
 // tea.Cmd chain with a plain ticker goroutine. It also periodically
-// rescans for default-matched processes so monitoring stays on even if
-// they restart under a new PID.
+// rescans for watched-name matches so monitoring stays on even if they
+// restart under a new PID.
 func (a *App) pollLoop() {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -106,7 +173,7 @@ func (a *App) pollLoop() {
 	for range ticker.C {
 		tick++
 		if tick%autoTrackRescanEvery == 0 {
-			a.autoTrackDefaults()
+			a.autoTrackWatched()
 		}
 		alerts := a.tracker.Refresh()
 		list := a.tracker.List()
@@ -129,46 +196,9 @@ func toTraySummaries(list []tracker.Tracked) []tray.ProcSummary {
 	return out
 }
 
-// DefaultTrackNames returns the process-name patterns the frontend should
-// pre-check in the picker (substring match, case-insensitive).
-func (a *App) DefaultTrackNames() []string {
-	return defaultTrackNames
-}
-
-// IsDefaultTracked reports whether name matches one of DefaultTrackNames.
-func (a *App) IsDefaultTracked(name string) bool {
-	lower := strings.ToLower(name)
-	for _, want := range defaultTrackNames {
-		if strings.Contains(lower, want) {
-			return true
-		}
-	}
-	return false
-}
-
 // ListProcesses returns every running process, heaviest-RSS first.
 func (a *App) ListProcesses() ([]procutil.Info, error) {
 	return procutil.ListProcesses()
-}
-
-// StartMonitoring begins tracking the given PIDs. Looks up each PID's
-// current info via a fresh scan so the tracker has an accurate starting
-// snapshot even if the picker's list is slightly stale.
-func (a *App) StartMonitoring(pids []int32) error {
-	infos, err := procutil.ListProcesses()
-	if err != nil {
-		return err
-	}
-	byPID := make(map[int32]procutil.Info, len(infos))
-	for _, info := range infos {
-		byPID[info.PID] = info
-	}
-	for _, pid := range pids {
-		if info, ok := byPID[pid]; ok {
-			a.tracker.Add(info)
-		}
-	}
-	return nil
 }
 
 // GetTracked returns a snapshot of currently tracked processes.
@@ -190,6 +220,20 @@ func (a *App) Kill(pid int32) {
 // a fixed window, matching the TUI's hardcoded 5-minute ignore duration.
 func (a *App) IgnoreFor(pid int32) {
 	a.tracker.IgnoreFor(pid, ignoreForTime)
+}
+
+// CapMemoryGB caps pid's memory at capGB gigabytes via a dedicated cgroup
+// (see internal/cgroup) and lets it keep running, instead of freezing it
+// with SIGSTOP — for processes doing legitimate heavy work (like a large
+// DB import) that shouldn't be paused outright, just bounded.
+func (a *App) CapMemoryGB(pid int32, capGB float64) error {
+	return a.tracker.Cap(pid, uint64(capGB*1024*1024*1024))
+}
+
+// UncapMemory removes a process's cgroup memory cap, returning it to
+// plain threshold-based tracking.
+func (a *App) UncapMemory(pid int32) error {
+	return a.tracker.Uncap(pid)
 }
 
 // GetLimitBytes returns the configured per-process memory threshold, in bytes.

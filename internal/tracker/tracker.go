@@ -6,18 +6,27 @@ package tracker
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"stasis/internal/cgroup"
 	"stasis/internal/procutil"
 )
 
 // Tracked is one monitored process plus the state the tracker layers on
-// top of it (paused, temporarily ignored).
+// top of it (paused, temporarily ignored, or capped).
 type Tracked struct {
 	Info        procutil.Info
 	Paused      bool
 	IgnoreUntil time.Time
+	// Capped and CapBytes describe a cgroup memory cap (see
+	// internal/cgroup): the process keeps running under kernel-enforced
+	// memory pressure instead of being frozen with SIGSTOP. Mutually
+	// exclusive in practice with Paused — Cap() clears Paused so a capped
+	// process actually runs.
+	Capped   bool
+	CapBytes uint64
 }
 
 // Reason identifies why an Alert was raised.
@@ -79,6 +88,28 @@ func (t *Tracker) Add(info procutil.Info) {
 	}
 }
 
+// RemoveByName stops tracking every process with an exact (case-
+// insensitive) name match, resuming it if paused and removing any cgroup
+// cap first — used when the user unchecks a watched name, so nothing is
+// left frozen or capped behind after it's no longer being watched.
+func (t *Tracker) RemoveByName(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lower := strings.ToLower(name)
+	for pid, tr := range t.items {
+		if strings.ToLower(tr.Info.Name) != lower {
+			continue
+		}
+		if tr.Capped {
+			_ = cgroup.Uncap(pid)
+		}
+		if tr.Paused {
+			_ = procutil.Resume(pid)
+		}
+		delete(t.items, pid)
+	}
+}
+
 // List returns a point-in-time snapshot of all tracked processes, sorted
 // by PID so the dashboard renders in a stable order across refreshes.
 func (t *Tracker) List() []Tracked {
@@ -120,12 +151,15 @@ func (t *Tracker) Refresh() []Alert {
 		rss, err := procutil.GetMemory(pid)
 		if err != nil {
 			delete(t.items, pid) // process exited
+			if tr.Capped {
+				_ = cgroup.Uncap(pid) // clean up its now-orphaned cgroup dir
+			}
 			continue
 		}
 		tr.Info.RSS = rss
 
-		if tr.Paused || now.Before(tr.IgnoreUntil) {
-			continue
+		if tr.Capped || tr.Paused || now.Before(tr.IgnoreUntil) {
+			continue // kernel is already enforcing a capped process's ceiling
 		}
 		if rss > t.Limit {
 			_ = procutil.Pause(pid)
@@ -153,7 +187,7 @@ func (t *Tracker) enforceSystemLimit(now time.Time) []Alert {
 
 	candidates := make([]*Tracked, 0, len(t.items))
 	for _, tr := range t.items {
-		if !tr.Paused && !now.Before(tr.IgnoreUntil) {
+		if !tr.Capped && !tr.Paused && !now.Before(tr.IgnoreUntil) {
 			candidates = append(candidates, tr)
 		}
 	}
@@ -190,8 +224,54 @@ func (t *Tracker) Continue(pid int32) {
 func (t *Tracker) Kill(pid int32) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if tr, ok := t.items[pid]; ok && tr.Capped {
+		_ = cgroup.Uncap(pid) // clean up its cgroup dir; the process is about to die anyway
+	}
 	_ = procutil.Terminate(pid)
 	delete(t.items, pid)
+}
+
+// Cap moves pid into its own cgroup with a hard memory ceiling at
+// capBytes (soft-throttled a bit before that via memory.high), so it
+// keeps running instead of being frozen — the kernel reclaims and
+// throttles its memory as it nears the cap, and only kills that one
+// process, contained to its own cgroup, if it truly can't stay under it.
+// Resumes the process first if it was paused, since the point is to let
+// it continue.
+func (t *Tracker) Cap(pid int32, capBytes uint64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tr, ok := t.items[pid]
+	if !ok {
+		return nil
+	}
+	if err := cgroup.Cap(pid, capBytes); err != nil {
+		return err
+	}
+	if tr.Paused {
+		_ = procutil.Resume(pid)
+		tr.Paused = false
+	}
+	tr.Capped = true
+	tr.CapBytes = capBytes
+	return nil
+}
+
+// Uncap removes a process's cgroup memory cap, returning it to plain
+// threshold-based tracking.
+func (t *Tracker) Uncap(pid int32) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tr, ok := t.items[pid]
+	if !ok {
+		return nil
+	}
+	if err := cgroup.Uncap(pid); err != nil {
+		return err
+	}
+	tr.Capped = false
+	tr.CapBytes = 0
+	return nil
 }
 
 // IgnoreFor resumes a paused process and suppresses further threshold

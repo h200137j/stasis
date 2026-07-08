@@ -1,8 +1,10 @@
 import {useEffect, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
-import {Continue, IgnoreFor, Kill} from '../../wailsjs/go/app/App';
+import {CapMemoryGB, Continue, IgnoreFor, Kill} from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
-import {Alert, Clock, Play, Skull} from './icons';
+import {Alert, Cap, Clock, Play, Skull} from './icons';
+
+const GIB = 1024 * 1024 * 1024;
 
 export default function AlertModal() {
     const [queue, setQueue] = useState([]);
@@ -17,6 +19,12 @@ export default function AlertModal() {
     const alert = queue[0];
     const dismiss = () => setQueue(prev => prev.slice(1));
     const act = (fn) => fn(alert.PID).then(dismiss);
+
+    // Doing real work (like a large DB import) shouldn't get frozen — cap
+    // it instead, a couple GiB above current usage, so it keeps running
+    // but the kernel bounds it rather than us freezing it outright.
+    const suggestedCapGB = Math.ceil(alert.Usage / GIB) + 2;
+    const capAndContinue = () => CapMemoryGB(alert.PID, suggestedCapGB).then(dismiss);
 
     const isSystem = alert.Reason === 'system-limit';
     const overBy = alert.Usage > alert.Limit ? alert.Usage - alert.Limit : 0;
@@ -59,7 +67,10 @@ export default function AlertModal() {
                 </div>
 
                 <div className="alert-actions">
-                    <button className="btn primary" onClick={() => act(Continue)}><Play/> Resume</button>
+                    <button className="btn primary" onClick={capAndContinue}>
+                        <Cap/> Cap at {suggestedCapGB} GiB &amp; continue
+                    </button>
+                    <button className="btn" onClick={() => act(Continue)}><Play/> Resume (no cap)</button>
                     <button className="btn" onClick={() => act(IgnoreFor)}><Clock/> Snooze 5 min</button>
                     <button className="btn danger" onClick={() => act(Kill)}><Skull/> Kill</button>
                 </div>

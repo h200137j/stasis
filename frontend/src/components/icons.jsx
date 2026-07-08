@@ -55,3 +55,12 @@ export const Alert = (p) => (
 export const ArrowLeft = (p) => (
     <svg {...base} {...p}><path d="M15 6l-6 6 6 6"/></svg>
 );
+export const Cap = (p) => (
+    <svg {...base} {...p}><path d="M12 3v6M8 5.5 10 9M16 5.5 14 9"/><path d="M4 20a8 8 0 0 1 16 0Z"/></svg>
+);
+export const Unlock = (p) => (
+    <svg {...base} {...p}><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.2-2.4"/></svg>
+);
+export const Chevron = (p) => (
+    <svg {...base} {...p}><path d="m8 5 8 7-8 7"/></svg>
+);

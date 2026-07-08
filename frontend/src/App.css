@@ -615,6 +615,44 @@
     min-width: 0;
 }
 
+.proc-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.proc-id-group {
+    cursor: pointer;
+}
+
+.chevron {
+    padding: 2px;
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+}
+
+.chevron svg {
+    transition: transform 0.18s var(--ease);
+}
+
+.chevron .rot90 {
+    transform: rotate(90deg);
+}
+
+.proc-group-children {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-left: 28px;
+    border-left: 1px solid var(--border);
+    margin-left: 20px;
+}
+
+.proc-group-children .proc {
+    background: rgba(15, 23, 42, 0.4);
+}
+
 .dot {
     width: 9px;
     height: 9px;
@@ -635,6 +673,11 @@
 
 .dot.ignoring {
     background: var(--warn);
+}
+
+.dot.capped {
+    background: #818cf8;
+    box-shadow: 0 0 8px rgba(129, 140, 248, 0.55);
 }
 
 .proc-name-wrap {
@@ -735,6 +778,12 @@
     color: var(--warn);
     background: rgba(251, 191, 36, 0.1);
     border: 1px solid rgba(251, 191, 36, 0.24);
+}
+
+.proc-status.capped {
+    color: #a5b4fc;
+    background: rgba(129, 140, 248, 0.12);
+    border: 1px solid rgba(129, 140, 248, 0.3);
 }
 
 .proc-actions {

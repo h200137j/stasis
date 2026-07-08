@@ -1,0 +1,79 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"stasis/internal/app"
+	"stasis/internal/tray"
+)
+
+//go:embed all:frontend/dist
+var assets embed.FS
+
+func main() {
+	// The tray icon runs as an unprivileged helper subprocess (see
+	// internal/tray) since the privileged (root) process can't join the
+	// login session's D-Bus. Dispatch to that mode before any of the
+	// normal root/flag handling below.
+	if len(os.Args) > 2 && os.Args[1] == tray.HelperFlag {
+		tray.RunHelper(os.Args[2])
+		return
+	}
+
+	limitGB := flag.Float64("limit-gb", 2.0, "memory threshold in GiB before a tracked process is paused")
+	reserveGB := flag.Float64("reserve-gb", 2.0, "keep at least this much total system RAM free; tracked processes get paused (largest first) if total usage climbs past (total RAM - this), to head off the Linux OOM killer")
+	flag.Parse()
+
+	if os.Geteuid() != 0 {
+		fmt.Fprintln(os.Stderr, "stasis must run as root (SIGSTOP/SIGKILL on arbitrary PIDs requires it).")
+		fmt.Fprintln(os.Stderr, "Relaunch with: sudo -E ./stasis")
+		os.Exit(1)
+	}
+
+	limitBytes := uint64(*limitGB * 1024 * 1024 * 1024)
+	reserveBytes := uint64(*reserveGB * 1024 * 1024 * 1024)
+	a := app.New(limitBytes, reserveBytes)
+
+	err := wails.Run(&options.App{
+		Title:            "stasis",
+		Width:            1024,
+		Height:           768,
+		StartHidden:      true,
+		AssetServer:      &assetserver.Options{Assets: assets},
+		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
+		OnStartup: func(ctx context.Context) {
+			a.Startup(ctx)
+			tray.StartParent(ctx)
+		},
+		OnShutdown: func(ctx context.Context) {
+			tray.Stop()
+			a.Shutdown(ctx)
+		},
+		// Closing the window (X button) hides it instead of quitting, so
+		// monitoring keeps running in the background; only the tray's Quit
+		// item actually exits the app. runtime.Quit() (called by the tray)
+		// routes through this same hook, so check WantsQuit to tell the two
+		// apart instead of always hiding.
+		OnBeforeClose: func(ctx context.Context) (prevent bool) {
+			if tray.WantsQuit() {
+				return false
+			}
+			wailsRuntime.WindowHide(ctx)
+			return true
+		},
+		Bind: []interface{}{a},
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err.Error())
+		os.Exit(1)
+	}
+}

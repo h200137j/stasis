@@ -6,6 +6,7 @@ import {
     EnterImportMode,
     ExitImportMode,
     GetLimitBytes,
+    GetRestartCommands,
     GetSystemLimitBytes,
     GetSystemTotalBytes,
     GetSystemUsedBytes,
@@ -13,12 +14,14 @@ import {
     IgnoreFor,
     Kill,
     PollIntervalSeconds,
+    ReclaimGroup,
+    RestartService,
     UncapMemoryGroup,
 } from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
 import {useCountUp} from '../hooks';
 import {AreaChart, Donut, Gauge, Sparkline} from './charts';
-import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Shield, Skull, Unlock} from './icons';
+import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Reclaim, Restart, Shield, Skull, Unlock} from './icons';
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
@@ -138,7 +141,7 @@ function groupStatus(items) {
     return {key: 'tracking', label: 'Live'};
 }
 
-function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport}) {
+function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart}) {
     const st = groupStatus(group.items);
     const rss = group.totalRSS;
     const groupProtected = group.items.some(t => t.Protected);
@@ -201,7 +204,15 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                                     <Cap/>
                                 </button>
                             )}
+                            <button className="icon-btn" title="Reclaim idle memory (pushes cold pages to swap; hot memory can't be freed)" onClick={() => onReclaim(group.name)}>
+                                <Reclaim/>
+                            </button>
                         </>
+                    )}
+                    {restartable && (
+                        <button className="icon-btn warn" title="Restart this service (stops and starts it)" onClick={() => onRestart(group.name)}>
+                            <Restart/>
+                        </button>
                     )}
                     <button className="icon-btn" title="Snooze all 5 min" onClick={() => group.items.forEach(t => onSnooze(t.Info.PID))}>
                         <Clock/>
@@ -240,6 +251,7 @@ export default function Dashboard({onAddMore}) {
     const [sysTotal, setSysTotal] = useState(0);
     const [sysLimit, setSysLimit] = useState(0);
     const [sysHistory, setSysHistory] = useState([]);
+    const [restartCmds, setRestartCmds] = useState({}); // lowercased name -> command
     const procHistory = useRef({}); // pid -> number[]
     const [, forceTick] = useState(0);
     const [expanded, setExpanded] = useState(new Set());
@@ -256,6 +268,7 @@ export default function Dashboard({onAddMore}) {
         PollIntervalSeconds().then(setPollInterval);
         GetSystemTotalBytes().then(setSysTotal);
         GetSystemLimitBytes().then(setSysLimit);
+        GetRestartCommands().then(m => setRestartCmds(m || {}));
         GetSystemUsedBytes().then(v => {
             setSysUsed(v);
             setSysHistory([v]);
@@ -304,6 +317,21 @@ export default function Dashboard({onAddMore}) {
     const handleExitImport = (name) => {
         const gb = promptImportNormalGB();
         if (gb !== null) ExitImportMode(name, gb);
+    };
+    // Reclaim errors are usually "reclaimed less than asked" (partial success),
+    // not failure — the RSS drop shows on the next poll. Only surface the
+    // protected-group refusal, which is a real "won't do it".
+    const handleReclaim = (name) => {
+        ReclaimGroup(name).catch(err => {
+            const msg = String(err);
+            if (msg.includes('import mode')) window.alert(msg);
+        });
+    };
+    // Restart stops and starts the service — destructive (drops connections /
+    // active work), so confirm first and surface any failure.
+    const handleRestart = (name) => {
+        if (!window.confirm(`Restart "${name}"? This stops and starts the service — open connections and in-progress work will be dropped.`)) return;
+        RestartService(name).catch(err => window.alert(String(err)));
     };
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
@@ -477,6 +505,9 @@ export default function Dashboard({onAddMore}) {
                                     onUncapGroup={handleUncapGroup}
                                     onEnterImport={handleEnterImport}
                                     onExitImport={handleExitImport}
+                                    onReclaim={handleReclaim}
+                                    restartable={!!restartCmds[g.name.toLowerCase()]}
+                                    onRestart={handleRestart}
                                 />
                             );
                         })}

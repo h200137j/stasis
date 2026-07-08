@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"os/exec"
+	"strings"
 	"testing"
 
 	"stasis/internal/procutil"
@@ -129,5 +130,24 @@ func TestEnterExitImportModeProtection(t *testing.T) {
 		if tr.items[pid].Protected {
 			t.Errorf("pid %d still Protected after ExitImportMode", pid)
 		}
+	}
+}
+
+// ReclaimGroup must refuse a protected (import mode) group — reclaiming a DB
+// buffer pool would thrash it — and no-op an empty group. Both paths return
+// before any cgroup write, so they run unprivileged.
+func TestReclaimGroupGuards(t *testing.T) {
+	pid := spawnSleep(t)
+	tr := New(1 << 62)
+	tr.Add(procutil.Info{PID: pid, Name: "mysqld"})
+	tr.mu.Lock()
+	tr.items[pid].Protected = true
+	tr.mu.Unlock()
+
+	if err := tr.ReclaimGroup("mysqld"); err == nil || !strings.Contains(err.Error(), "import mode") {
+		t.Errorf("ReclaimGroup on protected group: got %v, want an import-mode refusal", err)
+	}
+	if err := tr.ReclaimGroup("nonexistent"); err != nil {
+		t.Errorf("ReclaimGroup on unknown group: got %v, want nil no-op", err)
 	}
 }

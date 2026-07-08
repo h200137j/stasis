@@ -5,6 +5,7 @@
 package tracker
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -317,6 +318,49 @@ func (t *Tracker) UncapGroup(name string) error {
 		}
 	}
 	return cgroup.UncapGroup(name, pids)
+}
+
+// ReclaimGroup asks the kernel to reclaim memory from the named group — cold
+// anon pages to swap, clean file-backed pages dropped — returning RAM for a
+// group that is largely idle. It targets roughly half the group's current
+// resident memory (a conservative amount that reclaims cold pages without
+// forcing the whole working set out only to fault straight back). A group's
+// hot pages can't be reclaimed, so the actual amount freed depends on how idle
+// it is, and needs swap headroom for anon pages. Refuses a protected (import
+// mode) group: reclaiming a DB buffer pool just thrashes it. Best-effort — a
+// returned error usually means "reclaimed less than asked", not "nothing".
+func (t *Tracker) ReclaimGroup(name string) error {
+	t.mu.Lock()
+	lower := strings.ToLower(name)
+	_, capped := t.groupCaps[lower]
+	var pids []int32
+	var totalRSS uint64
+	protected := false
+	for _, tr := range t.items {
+		if strings.ToLower(tr.Info.Name) != lower {
+			continue
+		}
+		if tr.Protected {
+			protected = true
+		}
+		pids = append(pids, tr.Info.PID)
+		totalRSS += tr.Info.RSS
+	}
+	t.mu.Unlock() // reclaim can block on the kernel; don't hold up Refresh
+
+	if protected {
+		return fmt.Errorf("group %q is in import mode (protected); reclaim would thrash it", name)
+	}
+	if len(pids) == 0 || totalRSS == 0 {
+		return nil
+	}
+	target := totalRSS / 2
+	if capped {
+		// pids already live in the cap's cgroup — reclaim in place so we
+		// don't disturb the cap.
+		return cgroup.Reclaim(name, target)
+	}
+	return cgroup.ReclaimTransient(name, pids, target)
 }
 
 // EnterImportMode protects the named group so it can use full RAM (untouched

@@ -17,6 +17,14 @@ import (
 // Config is the persisted, user-editable state.
 type Config struct {
 	WatchedNames []string `json:"watchedNames"`
+	// RestartCommands maps a lowercased process name to a shell command that
+	// cleanly restarts that service (e.g. "mysqld" ->
+	// "/opt/lampp/lampp stopmysql && /opt/lampp/lampp startmysql"). Only names
+	// with an entry here get a
+	// "Restart service" button in the UI — generic re-exec of a GUI app from
+	// root would lose state and break its session, so restart is opt-in per
+	// known service.
+	RestartCommands map[string]string `json:"restartCommands"`
 }
 
 func dir() (string, error) {

@@ -6,6 +6,8 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,18 @@ const (
 // the user can uncheck these in the picker like anything else.
 var defaultWatchedNames = []string{"mysqld", "mariadbd", "mysql"}
 
+// defaultRestartCommands seeds the name -> restart-command map on first run.
+// Only names present here (merged with anything the user added to config)
+// show a "Restart service" button. Restart is opt-in per known service
+// because a generic kill-and-relaunch of a GUI app from root loses its state
+// and can't reattach to the user's desktop session.
+// XAMPP's lampp has no "restartmysql" subcommand — only stop/start — so the
+// restart is a stop-then-start compound.
+var defaultRestartCommands = map[string]string{
+	"mysqld":   "/opt/lampp/lampp stopmysql && /opt/lampp/lampp startmysql",
+	"mariadbd": "/opt/lampp/lampp stopmysql && /opt/lampp/lampp startmysql",
+}
+
 // App is bound to the Wails frontend: every exported method is callable
 // from JS, and ctx (once startup runs) lets it emit events back to it.
 type App struct {
@@ -38,6 +52,9 @@ type App struct {
 
 	namesMu      sync.Mutex
 	watchedNames map[string]bool // lowercased exact process names
+
+	restartMu       sync.Mutex
+	restartCommands map[string]string // lowercased name -> restart shell command
 }
 
 // New creates an App with the given per-process memory threshold and
@@ -56,7 +73,7 @@ func New(limitBytes, reserveBytes uint64) *App {
 			t.SystemLimit = total - reserveBytes
 		}
 	}
-	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool)}
+	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool), restartCommands: make(map[string]string)}
 }
 
 // Startup is a Wails lifecycle hook: it loads the persisted watched-name
@@ -67,8 +84,10 @@ func New(limitBytes, reserveBytes uint64) *App {
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 
+	cfg, _ := config.Load()
+
 	names := defaultWatchedNames
-	if cfg, err := config.Load(); err == nil && len(cfg.WatchedNames) > 0 {
+	if len(cfg.WatchedNames) > 0 {
 		names = cfg.WatchedNames
 	}
 	a.namesMu.Lock()
@@ -76,6 +95,17 @@ func (a *App) Startup(ctx context.Context) {
 		a.watchedNames[strings.ToLower(n)] = true
 	}
 	a.namesMu.Unlock()
+
+	// Restart commands: built-in defaults, overlaid by anything the user
+	// added or changed in config (config wins on a key collision).
+	a.restartMu.Lock()
+	for name, cmd := range defaultRestartCommands {
+		a.restartCommands[strings.ToLower(name)] = cmd
+	}
+	for name, cmd := range cfg.RestartCommands {
+		a.restartCommands[strings.ToLower(name)] = cmd
+	}
+	a.restartMu.Unlock()
 
 	a.autoTrackWatched()
 	go a.pollLoop()
@@ -143,7 +173,13 @@ func (a *App) SetWatchedNames(names []string) error {
 	for n := range next {
 		list = append(list, n)
 	}
-	return config.Save(config.Config{WatchedNames: list})
+	a.restartMu.Lock()
+	restarts := make(map[string]string, len(a.restartCommands))
+	for k, v := range a.restartCommands {
+		restarts[k] = v
+	}
+	a.restartMu.Unlock()
+	return config.Save(config.Config{WatchedNames: list, RestartCommands: restarts})
 }
 
 // Shutdown is a Wails lifecycle hook: it resumes every paused process so
@@ -236,6 +272,46 @@ func (a *App) CapMemoryGroupGB(name string, capGB float64) error {
 // processes to plain threshold-based tracking.
 func (a *App) UncapMemoryGroup(name string) error {
 	return a.tracker.UncapGroup(name)
+}
+
+// GetRestartCommands returns the lowercased name -> restart-command map, so
+// the frontend can show a "Restart service" button only for names that have
+// one configured.
+func (a *App) GetRestartCommands() map[string]string {
+	a.restartMu.Lock()
+	defer a.restartMu.Unlock()
+	out := make(map[string]string, len(a.restartCommands))
+	for k, v := range a.restartCommands {
+		out[k] = v
+	}
+	return out
+}
+
+// RestartService runs the configured restart command for name (matched case-
+// insensitively), cleanly stopping and starting that service — e.g. mysqld
+// via its XAMPP wrapper. Errors if the name has no configured command, or if
+// the command fails (its combined output is included). Blocks until the
+// restart command returns.
+func (a *App) RestartService(name string) error {
+	a.restartMu.Lock()
+	cmdStr, ok := a.restartCommands[strings.ToLower(name)]
+	a.restartMu.Unlock()
+	if !ok {
+		return fmt.Errorf("no restart command configured for %q", name)
+	}
+	out, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("restart %q failed: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ReclaimGroup asks the kernel to reclaim idle memory from a tracked group
+// (cold pages to swap, clean file pages dropped), returning RAM without
+// killing or pausing anything. Works on any tracked group; skips one in
+// import mode.
+func (a *App) ReclaimGroup(name string) error {
+	return a.tracker.ReclaimGroup(name)
 }
 
 // EnterImportMode protects name (full RAM, never paused/capped/killed) and

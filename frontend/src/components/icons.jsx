@@ -69,3 +69,11 @@ export const Chevron = (p) => (
 export const Shield = (p) => (
     <svg {...base} {...p}><path d="M12 3 5 6v5c0 4.2 2.9 7.6 7 9 4.1-1.4 7-4.8 7-9V6l-7-3Z"/><path d="m9 11.5 2 2 4-4.5"/></svg>
 );
+// Reclaim = return idle memory (down arrow into a tray).
+export const Reclaim = (p) => (
+    <svg {...base} {...p}><path d="M12 3v9m0 0 3.5-3.5M12 12 8.5 8.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+);
+// Restart = power-cycle a service (circular arrow + power stem).
+export const Restart = (p) => (
+    <svg {...base} {...p}><path d="M12 3v6"/><path d="M6.3 7.3a8 8 0 1 0 11.4 0"/></svg>
+);

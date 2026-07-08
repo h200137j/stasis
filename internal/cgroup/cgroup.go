@@ -39,12 +39,12 @@ func sanitize(name string) string {
 	return b.String()
 }
 
-// CapGroup creates (or updates the limit on) the shared cgroup for every
-// process named name, capping their combined memory at maxBytes.
-// memory.high is set a little below maxBytes so the kernel starts
-// reclaiming and throttling before the hard ceiling, smoothing the ramp
-// instead of a sudden cliff. Safe to call again later to change the limit.
-func CapGroup(name string, maxBytes uint64) error {
+// ensureRoot creates the stasis cgroup root and delegates the memory
+// controller to its children. A child only gets real memory.* files
+// (memory.max, memory.high, memory.reclaim, …) if this directory has
+// "+memory" in cgroup.subtree_control — enabling it on /sys/fs/cgroup itself
+// does NOT propagate two levels down on its own. Idempotent.
+func ensureRoot() error {
 	rootExisted := true
 	if _, err := os.Stat(root); os.IsNotExist(err) {
 		rootExisted = false
@@ -53,14 +53,75 @@ func CapGroup(name string, maxBytes uint64) error {
 		return fmt.Errorf("create cgroup root: %w", err)
 	}
 	if !rootExisted {
-		// A child only gets real memory.max/memory.high files if this
-		// directory delegates the memory controller to its children —
-		// enabling it on /sys/fs/cgroup itself does NOT propagate two
-		// levels down on its own. Without this, group-* dirs silently end
-		// up with no memory.* controller files at all.
 		if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("+memory"), 0644); err != nil {
 			return fmt.Errorf("enable memory controller on cgroup root: %w", err)
 		}
+	}
+	return nil
+}
+
+// Reclaim asks the kernel to reclaim about bytes of memory from name's
+// existing cgroup — cold anon pages pushed to swap, clean file-backed pages
+// dropped. The cgroup must already exist (the group is capped). Best-effort:
+// the kernel reclaims up to bytes, and writing memory.reclaim can report an
+// error when it couldn't reach the full amount even though it freed some, so
+// callers should treat a returned error as "reclaimed less than asked", not
+// "did nothing".
+func Reclaim(name string, bytes uint64) error {
+	if err := writeFile(filepath.Join(groupDir(name), "memory.reclaim"), bytes); err != nil {
+		return fmt.Errorf("reclaim from cgroup for %q: %w", name, err)
+	}
+	return nil
+}
+
+// ReclaimTransient reclaims from a group that has no persistent cap: it
+// briefly places the given pids in a temporary, uncapped cgroup (so
+// membership alone changes nothing), reclaims, then moves them back to the
+// root cgroup and removes the temp dir. Evicted pages stay evicted regardless
+// of later membership. Only for uncapped groups — callers with a live cap
+// must use Reclaim instead, or this would move the pids out of their cap.
+func ReclaimTransient(name string, pids []int32, bytes uint64) error {
+	if err := ensureRoot(); err != nil {
+		return err
+	}
+	dir := groupDir(name)
+	created := false
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("create transient cgroup for %q: %w", name, err)
+		}
+		created = true
+	}
+	for _, pid := range pids {
+		if procAlive(pid) {
+			_ = writeFile(filepath.Join(dir, "cgroup.procs"), uint64(pid))
+		}
+	}
+	reclaimErr := writeFile(filepath.Join(dir, "memory.reclaim"), bytes)
+	// Move the pids back to the root cgroup and drop the temp dir (only if we
+	// created it — never remove a dir that turned out to already exist).
+	for _, pid := range pids {
+		if procAlive(pid) {
+			_ = writeFile("/sys/fs/cgroup/cgroup.procs", uint64(pid))
+		}
+	}
+	if created {
+		_ = os.Remove(dir)
+	}
+	if reclaimErr != nil {
+		return fmt.Errorf("reclaim from transient cgroup for %q: %w", name, reclaimErr)
+	}
+	return nil
+}
+
+// CapGroup creates (or updates the limit on) the shared cgroup for every
+// process named name, capping their combined memory at maxBytes.
+// memory.high is set a little below maxBytes so the kernel starts
+// reclaiming and throttling before the hard ceiling, smoothing the ramp
+// instead of a sudden cliff. Safe to call again later to change the limit.
+func CapGroup(name string, maxBytes uint64) error {
+	if err := ensureRoot(); err != nil {
+		return err
 	}
 	dir := groupDir(name)
 	if err := os.MkdirAll(dir, 0755); err != nil {

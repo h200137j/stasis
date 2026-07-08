@@ -238,6 +238,19 @@ func (a *App) UncapMemoryGroup(name string) error {
 	return a.tracker.UncapGroup(name)
 }
 
+// EnterImportMode protects name (full RAM, never paused/capped/killed) and
+// caps every other tracked group at othersCapGB each, so the kernel reclaims
+// their memory for a heavy job like a large DB import.
+func (a *App) EnterImportMode(name string, othersCapGB float64) error {
+	return a.tracker.EnterImportMode(name, uint64(othersCapGB*1024*1024*1024))
+}
+
+// ExitImportMode ends import mode: restores the other groups and caps name at
+// normalCapGB, its normal off-import ceiling.
+func (a *App) ExitImportMode(name string, normalCapGB float64) error {
+	return a.tracker.ExitImportMode(name, uint64(normalCapGB*1024*1024*1024))
+}
+
 // GetLimitBytes returns the configured per-process memory threshold, in bytes.
 func (a *App) GetLimitBytes() uint64 {
 	return a.limit

@@ -3,6 +3,8 @@ import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {
     CapMemoryGroupGB,
     Continue,
+    EnterImportMode,
+    ExitImportMode,
     GetLimitBytes,
     GetSystemLimitBytes,
     GetSystemTotalBytes,
@@ -16,12 +18,13 @@ import {
 import {humanize} from '../format';
 import {useCountUp} from '../hooks';
 import {AreaChart, Donut, Gauge, Sparkline} from './charts';
-import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Skull, Unlock} from './icons';
+import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Shield, Skull, Unlock} from './icons';
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 
 function statusOf(t) {
+    if (t.Protected) return {key: 'protected', label: 'Import mode'};
     if (t.Capped) return {key: 'capped', label: `Capped @ ${(t.CapBytes / GIB).toFixed(1)} GiB`};
     if (t.Paused) return {key: 'paused', label: 'Paused'};
     if (t.IgnoreUntil && new Date(t.IgnoreUntil) > new Date()) return {key: 'ignoring', label: 'Snoozed'};
@@ -31,6 +34,20 @@ function statusOf(t) {
 function promptCapGB(currentBytes) {
     const suggested = Math.max(1, Math.ceil(currentBytes / GIB) + 1);
     const input = window.prompt('Cap memory at how many GiB? Process keeps running; the kernel bounds it.', suggested);
+    if (input === null) return null;
+    const gb = parseFloat(input);
+    return Number.isFinite(gb) && gb > 0 ? gb : null;
+}
+
+function promptImportOthersGB() {
+    const input = window.prompt('Import mode: cap every OTHER group at how many GiB each? (frees RAM for this group)', 1.5);
+    if (input === null) return null;
+    const gb = parseFloat(input);
+    return Number.isFinite(gb) && gb > 0 ? gb : null;
+}
+
+function promptImportNormalGB() {
+    const input = window.prompt('End import mode: cap this group at how many GiB now? (its normal ceiling)', 2);
     if (input === null) return null;
     const gb = parseFloat(input);
     return Number.isFinite(gb) && gb > 0 ? gb : null;
@@ -112,6 +129,7 @@ function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze}) {
 // groupStatus picks the single worst-case status across a group's
 // instances to summarize in the collapsed row (paused is most urgent).
 function groupStatus(items) {
+    if (items.some(t => t.Protected)) return {key: 'protected', label: 'Import mode'};
     if (items.some(t => t.Paused)) return {key: 'paused', label: `Paused (${items.filter(t => t.Paused).length})`};
     if (items.some(t => t.Capped)) return {key: 'capped', label: `Capped (${items.filter(t => t.Capped).length})`};
     if (items.some(t => t.IgnoreUntil && new Date(t.IgnoreUntil) > new Date())) {
@@ -120,9 +138,10 @@ function groupStatus(items) {
     return {key: 'tracking', label: 'Live'};
 }
 
-function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup}) {
+function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport}) {
     const st = groupStatus(group.items);
     const rss = group.totalRSS;
+    const groupProtected = group.items.some(t => t.Protected);
     const groupCapped = group.items.some(t => t.Capped);
     const groupCapBytes = groupCapped ? group.items.find(t => t.Capped).CapBytes : 0;
     const effectiveLimit = groupCapped ? groupCapBytes : limit;
@@ -164,14 +183,25 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                             <Play/>
                         </button>
                     )}
-                    {groupCapped ? (
-                        <button className="icon-btn" title="Remove group memory cap" onClick={() => onUncapGroup(group.name)}>
-                            <Unlock/>
+                    {groupProtected ? (
+                        <button className="icon-btn protected" title="End import mode: restore other groups, cap this one normally" onClick={() => onExitImport(group.name)}>
+                            <Shield/>
                         </button>
                     ) : (
-                        <button className="icon-btn" title="Cap this group's combined memory (keeps running, bounded)" onClick={() => onCapGroup(group.name, group.totalRSS)}>
-                            <Cap/>
-                        </button>
+                        <>
+                            <button className="icon-btn" title="Import mode: protect this group (full RAM), squeeze every other group" onClick={() => onEnterImport(group.name)}>
+                                <Shield/>
+                            </button>
+                            {groupCapped ? (
+                                <button className="icon-btn" title="Remove group memory cap" onClick={() => onUncapGroup(group.name)}>
+                                    <Unlock/>
+                                </button>
+                            ) : (
+                                <button className="icon-btn" title="Cap this group's combined memory (keeps running, bounded)" onClick={() => onCapGroup(group.name, group.totalRSS)}>
+                                    <Cap/>
+                                </button>
+                            )}
+                        </>
                     )}
                     <button className="icon-btn" title="Snooze all 5 min" onClick={() => group.items.forEach(t => onSnooze(t.Info.PID))}>
                         <Clock/>
@@ -267,6 +297,14 @@ export default function Dashboard({onAddMore}) {
         if (gb !== null) CapMemoryGroupGB(name, gb);
     };
     const handleUncapGroup = (name) => UncapMemoryGroup(name);
+    const handleEnterImport = (name) => {
+        const gb = promptImportOthersGB();
+        if (gb !== null) EnterImportMode(name, gb);
+    };
+    const handleExitImport = (name) => {
+        const gb = promptImportNormalGB();
+        if (gb !== null) ExitImportMode(name, gb);
+    };
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
 
@@ -437,6 +475,8 @@ export default function Dashboard({onAddMore}) {
                                     onSnooze={act(IgnoreFor)}
                                     onCapGroup={handleCapGroup}
                                     onUncapGroup={handleUncapGroup}
+                                    onEnterImport={handleEnterImport}
+                                    onExitImport={handleExitImport}
                                 />
                             );
                         })}

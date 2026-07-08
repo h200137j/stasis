@@ -27,6 +27,11 @@ type Tracked struct {
 	// process actually runs.
 	Capped   bool
 	CapBytes uint64
+	// Protected marks a group under import mode: never auto-paused, capped,
+	// or killed, and kept uncapped so it can use full RAM (e.g. mysqld
+	// running a large import). Set by EnterImportMode, cleared by
+	// ExitImportMode. See tracker.EnterImportMode.
+	Protected bool
 }
 
 // Reason identifies why an Alert was raised.
@@ -75,6 +80,13 @@ type Tracker struct {
 	// newly-appeared instance (e.g. a restarted process, or a rescan
 	// picking up one that just launched) into the existing cap.
 	groupCaps map[string]uint64
+	// importProtected is the lowercased name of the group under import mode
+	// (see EnterImportMode), or "" when import mode is off. importCappedNames
+	// maps lowercased -> original name for every OTHER group import mode
+	// capped, so ExitImportMode uncaps exactly those and leaves a group the
+	// user manually capped alone.
+	importProtected   string
+	importCappedNames map[string]string
 }
 
 // New creates a Tracker with the given per-process memory threshold, in
@@ -94,7 +106,12 @@ func (t *Tracker) Add(info procutil.Info) {
 		return
 	}
 	tr := &Tracked{Info: info}
-	if capBytes, ok := t.groupCaps[strings.ToLower(info.Name)]; ok {
+	lower := strings.ToLower(info.Name)
+	if t.importProtected != "" && lower == t.importProtected {
+		// Import mode is on for this name (e.g. mysqld restarted under a new
+		// PID mid-import): keep it protected and uncapped, never joined to a cap.
+		tr.Protected = true
+	} else if capBytes, ok := t.groupCaps[lower]; ok {
 		if err := cgroup.JoinGroup(info.Name, info.PID); err == nil {
 			tr.Capped = true
 			tr.CapBytes = capBytes
@@ -179,8 +196,8 @@ func (t *Tracker) Refresh() []Alert {
 		}
 		tr.Info.RSS = rss
 
-		if tr.Capped || tr.Paused || now.Before(tr.IgnoreUntil) {
-			continue // kernel is already enforcing a capped process's ceiling
+		if tr.Protected || tr.Capped || tr.Paused || now.Before(tr.IgnoreUntil) {
+			continue // protected (import mode) or kernel is already enforcing a capped process's ceiling
 		}
 		if rss > t.Limit {
 			_ = procutil.Pause(pid)
@@ -208,7 +225,7 @@ func (t *Tracker) enforceSystemLimit(now time.Time) []Alert {
 
 	candidates := make([]*Tracked, 0, len(t.items))
 	for _, tr := range t.items {
-		if !tr.Capped && !tr.Paused && !now.Before(tr.IgnoreUntil) {
+		if !tr.Protected && !tr.Capped && !tr.Paused && !now.Before(tr.IgnoreUntil) {
 			candidates = append(candidates, tr)
 		}
 	}
@@ -300,6 +317,137 @@ func (t *Tracker) UncapGroup(name string) error {
 		}
 	}
 	return cgroup.UncapGroup(name, pids)
+}
+
+// EnterImportMode protects the named group so it can use full RAM (untouched
+// by auto-pause/cap/kill), and caps every OTHER tracked group at
+// othersCapBytes each so the kernel reclaims their pages and hands the memory
+// to the protected group — the setup for a heavy job like a large DB import.
+// Protecting the group also removes any existing cap on it (otherwise the
+// import would hit the old ceiling and get OOM-killed). Groups the user
+// manually capped before import mode are left untouched, so they aren't
+// wrongly freed on exit. Best-effort per group; records state so exit can
+// undo exactly what it did and newly-appeared instances behave (see Add).
+func (t *Tracker) EnterImportMode(name string, othersCapBytes uint64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lower := strings.ToLower(name)
+
+	// 1. Protect the named group: resume it if paused (protected means it
+	//    must actually run) and drop any existing cap so it gets full RAM.
+	var protectedPIDs []int32
+	for pid, tr := range t.items {
+		if strings.ToLower(tr.Info.Name) != lower {
+			continue
+		}
+		tr.Protected = true
+		if tr.Paused {
+			_ = procutil.Resume(pid)
+			tr.Paused = false
+		}
+		if tr.Capped {
+			protectedPIDs = append(protectedPIDs, pid)
+			tr.Capped = false
+			tr.CapBytes = 0
+		}
+	}
+	if _, ok := t.groupCaps[lower]; ok {
+		delete(t.groupCaps, lower)
+		_ = cgroup.UncapGroup(name, protectedPIDs)
+	}
+
+	// 2. Squeeze every OTHER group. Collect distinct names (lower -> original
+	//    for correct cgroup paths), then cap each — skipping any the user
+	//    already capped manually, which stays at its own ceiling.
+	otherNames := make(map[string]string)
+	for _, tr := range t.items {
+		l := strings.ToLower(tr.Info.Name)
+		if l != lower {
+			otherNames[l] = tr.Info.Name
+		}
+	}
+	capped := make(map[string]string)
+	for l, orig := range otherNames {
+		if _, already := t.groupCaps[l]; already {
+			continue // respect a pre-existing manual cap; leave it alone
+		}
+		if err := cgroup.CapGroup(orig, othersCapBytes); err != nil {
+			continue // best-effort: skip this group rather than fail the whole call
+		}
+		t.groupCaps[l] = othersCapBytes
+		capped[l] = orig
+		for pid, tr := range t.items {
+			if strings.ToLower(tr.Info.Name) != l {
+				continue
+			}
+			if err := cgroup.JoinGroup(orig, pid); err != nil {
+				continue
+			}
+			if tr.Paused {
+				_ = procutil.Resume(pid)
+				tr.Paused = false
+			}
+			tr.Capped = true
+			tr.CapBytes = othersCapBytes
+		}
+	}
+
+	t.importProtected = lower
+	t.importCappedNames = capped
+	return nil
+}
+
+// ExitImportMode ends import mode: clears protection on name, uncaps exactly
+// the groups EnterImportMode capped (leaving any pre-existing manual cap in
+// place), and caps the previously-protected group at normalCapBytes so it
+// returns to a normal ceiling like any other group.
+func (t *Tracker) ExitImportMode(name string, normalCapBytes uint64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lower := strings.ToLower(name)
+
+	for _, tr := range t.items {
+		if strings.ToLower(tr.Info.Name) == lower {
+			tr.Protected = false
+		}
+	}
+
+	// Uncap only what import mode capped.
+	for l, orig := range t.importCappedNames {
+		delete(t.groupCaps, l)
+		var pids []int32
+		for pid, tr := range t.items {
+			if strings.ToLower(tr.Info.Name) == l {
+				pids = append(pids, pid)
+				tr.Capped = false
+				tr.CapBytes = 0
+			}
+		}
+		_ = cgroup.UncapGroup(orig, pids)
+	}
+
+	// Cap the previously-protected group at its normal off-import ceiling.
+	if err := cgroup.CapGroup(name, normalCapBytes); err == nil {
+		t.groupCaps[lower] = normalCapBytes
+		for pid, tr := range t.items {
+			if strings.ToLower(tr.Info.Name) != lower {
+				continue
+			}
+			if err := cgroup.JoinGroup(name, pid); err != nil {
+				continue
+			}
+			if tr.Paused {
+				_ = procutil.Resume(pid)
+				tr.Paused = false
+			}
+			tr.Capped = true
+			tr.CapBytes = normalCapBytes
+		}
+	}
+
+	t.importProtected = ""
+	t.importCappedNames = nil
+	return nil
 }
 
 // IgnoreFor resumes a paused process and suppresses further threshold

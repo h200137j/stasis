@@ -64,3 +64,8 @@ export const Unlock = (p) => (
 export const Chevron = (p) => (
     <svg {...base} {...p}><path d="m8 5 8 7-8 7"/></svg>
 );
+// Shield = import mode (this group protected, gets full RAM). Filled check for
+// the active/on state.
+export const Shield = (p) => (
+    <svg {...base} {...p}><path d="M12 3 5 6v5c0 4.2 2.9 7.6 7 9 4.1-1.4 7-4.8 7-9V6l-7-3Z"/><path d="m9 11.5 2 2 4-4.5"/></svg>
+);

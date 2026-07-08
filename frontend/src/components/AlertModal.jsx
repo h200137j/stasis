@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
-import {CapMemoryGB, Continue, IgnoreFor, Kill} from '../../wailsjs/go/app/App';
+import {CapMemoryGroupGB, Continue, IgnoreFor, Kill} from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
 import {Alert, Cap, Clock, Play, Skull} from './icons';
 
@@ -21,10 +21,11 @@ export default function AlertModal() {
     const act = (fn) => fn(alert.PID).then(dismiss);
 
     // Doing real work (like a large DB import) shouldn't get frozen — cap
-    // it instead, a couple GiB above current usage, so it keeps running
-    // but the kernel bounds it rather than us freezing it outright.
+    // the whole group (every process named alert.Name, combined) instead,
+    // a couple GiB above current usage, so it keeps running but the
+    // kernel bounds its total footprint rather than us freezing it.
     const suggestedCapGB = Math.ceil(alert.Usage / GIB) + 2;
-    const capAndContinue = () => CapMemoryGB(alert.PID, suggestedCapGB).then(dismiss);
+    const capAndContinue = () => CapMemoryGroupGB(alert.Name, suggestedCapGB).then(dismiss);
 
     const isSystem = alert.Reason === 'system-limit';
     const overBy = alert.Usage > alert.Limit ? alert.Usage - alert.Limit : 0;

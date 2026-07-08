@@ -1,8 +1,10 @@
-// Package cgroup caps a process's memory using Linux cgroup v2, as an
-// alternative to SIGSTOP: instead of freezing a process outright, it's
-// moved into its own cgroup with a memory ceiling, so the kernel throttles
-// and reclaims its memory as it approaches the cap, and only kills that
-// one cgroup (not the whole system) if it truly can't stay under it.
+// Package cgroup caps a process name's combined memory using Linux
+// cgroup v2, as an alternative to SIGSTOP: instead of freezing a process
+// outright, every instance of a given name (e.g. all 27 "code" processes)
+// shares one cgroup with a memory ceiling, so the kernel throttles and
+// reclaims memory as their combined usage approaches the cap, and only
+// kills that one cgroup (not the whole system) if it truly can't stay
+// under it. The cap is on the group's total, not any single instance.
 package cgroup
 
 import (
@@ -10,58 +12,91 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"unicode"
 )
 
-// root is where stasis creates one subdirectory per capped PID.
+// root is where stasis creates one subdirectory per capped process name.
 const root = "/sys/fs/cgroup/stasis"
 
-func groupDir(pid int32) string {
-	return filepath.Join(root, fmt.Sprintf("pid-%d", pid))
+func groupDir(name string) string {
+	return filepath.Join(root, "group-"+sanitize(name))
 }
 
-// Cap moves pid into its own cgroup and caps its memory at maxBytes.
+// sanitize keeps a process name safe to use as a single path component.
+func sanitize(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
+// CapGroup creates (or updates the limit on) the shared cgroup for every
+// process named name, capping their combined memory at maxBytes.
 // memory.high is set a little below maxBytes so the kernel starts
-// reclaiming and throttling the process before it hits the hard ceiling,
-// smoothing the ramp instead of a sudden cliff. If the process genuinely
-// can't stay under memory.max, the kernel's cgroup-scoped OOM killer takes
-// it out on its own — contained to this one process, not a system-wide OOM.
-func Cap(pid int32, maxBytes uint64) error {
+// reclaiming and throttling before the hard ceiling, smoothing the ramp
+// instead of a sudden cliff. Safe to call again later to change the limit.
+func CapGroup(name string, maxBytes uint64) error {
+	rootExisted := true
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		rootExisted = false
+	}
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return fmt.Errorf("create cgroup root: %w", err)
 	}
-	dir := groupDir(pid)
+	if !rootExisted {
+		// A child only gets real memory.max/memory.high files if this
+		// directory delegates the memory controller to its children —
+		// enabling it on /sys/fs/cgroup itself does NOT propagate two
+		// levels down on its own. Without this, group-* dirs silently end
+		// up with no memory.* controller files at all.
+		if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("+memory"), 0644); err != nil {
+			return fmt.Errorf("enable memory controller on cgroup root: %w", err)
+		}
+	}
+	dir := groupDir(name)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create cgroup for pid %d: %w", pid, err)
+		return fmt.Errorf("create cgroup for %q: %w", name, err)
 	}
 	highBytes := maxBytes * 9 / 10
 	if err := writeFile(filepath.Join(dir, "memory.high"), highBytes); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(dir, "memory.max"), maxBytes); err != nil {
-		return err
-	}
-	if err := writeFile(filepath.Join(dir, "cgroup.procs"), uint64(pid)); err != nil {
-		return fmt.Errorf("move pid %d into cgroup: %w", pid, err)
+	return writeFile(filepath.Join(dir, "memory.max"), maxBytes)
+}
+
+// JoinGroup moves pid into name's shared cgroup. CapGroup must have been
+// called first (once) to set it up; JoinGroup is then called once per
+// member, including ones that appear later (e.g. a restarted instance).
+func JoinGroup(name string, pid int32) error {
+	if err := writeFile(filepath.Join(groupDir(name), "cgroup.procs"), uint64(pid)); err != nil {
+		return fmt.Errorf("move pid %d into cgroup for %q: %w", pid, name, err)
 	}
 	return nil
 }
 
-// Uncap moves pid back to the root cgroup and removes its dedicated
-// cgroup. Safe to call even if the process has already exited (the
-// process-move step is skipped if it's gone; the directory is still
-// cleaned up).
-func Uncap(pid int32) error {
-	dir := groupDir(pid)
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return nil // never capped, or already cleaned up
-	}
-	if procAlive(pid) {
-		if err := writeFile("/sys/fs/cgroup/cgroup.procs", uint64(pid)); err != nil {
-			return fmt.Errorf("move pid %d back to root cgroup: %w", pid, err)
+// UncapGroup moves every given (still-alive) pid back to the root cgroup
+// and removes name's shared cgroup.
+func UncapGroup(name string, pids []int32) error {
+	dir := groupDir(name)
+	for _, pid := range pids {
+		if procAlive(pid) {
+			_ = writeFile("/sys/fs/cgroup/cgroup.procs", uint64(pid))
 		}
 	}
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return nil
+	}
 	if err := os.Remove(dir); err != nil {
-		return fmt.Errorf("remove cgroup for pid %d: %w", pid, err)
+		return fmt.Errorf("remove cgroup for %q: %w", name, err)
 	}
 	return nil
 }

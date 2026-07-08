@@ -222,18 +222,20 @@ func (a *App) IgnoreFor(pid int32) {
 	a.tracker.IgnoreFor(pid, ignoreForTime)
 }
 
-// CapMemoryGB caps pid's memory at capGB gigabytes via a dedicated cgroup
-// (see internal/cgroup) and lets it keep running, instead of freezing it
+// CapMemoryGroupGB caps every currently-tracked process named name at a
+// combined ceiling of capGB gigabytes via a shared cgroup (see
+// internal/cgroup), and lets them keep running instead of freezing them
 // with SIGSTOP — for processes doing legitimate heavy work (like a large
-// DB import) that shouldn't be paused outright, just bounded.
-func (a *App) CapMemoryGB(pid int32, capGB float64) error {
-	return a.tracker.Cap(pid, uint64(capGB*1024*1024*1024))
+// DB import, or a pile of editor windows) that shouldn't be paused
+// outright, just bounded as a group.
+func (a *App) CapMemoryGroupGB(name string, capGB float64) error {
+	return a.tracker.CapGroup(name, uint64(capGB*1024*1024*1024))
 }
 
-// UncapMemory removes a process's cgroup memory cap, returning it to
-// plain threshold-based tracking.
-func (a *App) UncapMemory(pid int32) error {
-	return a.tracker.Uncap(pid)
+// UncapMemoryGroup removes a group's cgroup memory cap, returning its
+// processes to plain threshold-based tracking.
+func (a *App) UncapMemoryGroup(name string) error {
+	return a.tracker.UncapGroup(name)
 }
 
 // GetLimitBytes returns the configured per-process memory threshold, in bytes.

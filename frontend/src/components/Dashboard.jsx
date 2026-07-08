@@ -1,7 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {
-    CapMemoryGB,
+    CapMemoryGroupGB,
     Continue,
     GetLimitBytes,
     GetSystemLimitBytes,
@@ -11,7 +11,7 @@ import {
     IgnoreFor,
     Kill,
     PollIntervalSeconds,
-    UncapMemory,
+    UncapMemoryGroup,
 } from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
 import {useCountUp} from '../hooks';
@@ -62,7 +62,7 @@ function Kpi({icon, label, value, tone = '', delay = 0}) {
     );
 }
 
-function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze, onCap, onUncap}) {
+function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze}) {
     const st = statusOf(t);
     const rss = t.Info.RSS;
     const effectiveLimit = t.Capped ? t.CapBytes : limit;
@@ -98,15 +98,6 @@ function ProcessRow({t, history, limit, index, onResume, onKill, onSnooze, onCap
                         <Play/>
                     </button>
                 )}
-                {t.Capped ? (
-                    <button className="icon-btn" title="Remove memory cap" onClick={() => onUncap(t.Info.PID)}>
-                        <Unlock/>
-                    </button>
-                ) : (
-                    <button className="icon-btn" title="Cap memory (keeps running, bounded)" onClick={() => onCap(t.Info.PID, t.Info.RSS)}>
-                        <Cap/>
-                    </button>
-                )}
                 <button className="icon-btn" title="Snooze 5 min" onClick={() => onSnooze(t.Info.PID)}>
                     <Clock/>
                 </button>
@@ -129,10 +120,13 @@ function groupStatus(items) {
     return {key: 'tracking', label: 'Live'};
 }
 
-function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCap, onUncap}) {
+function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup}) {
     const st = groupStatus(group.items);
     const rss = group.totalRSS;
-    const frac = limit > 0 ? Math.min(1, rss / limit) : 0;
+    const groupCapped = group.items.some(t => t.Capped);
+    const groupCapBytes = groupCapped ? group.items.find(t => t.Capped).CapBytes : 0;
+    const effectiveLimit = groupCapped ? groupCapBytes : limit;
+    const frac = effectiveLimit > 0 ? Math.min(1, rss / effectiveLimit) : 0;
     const barTone = frac >= 0.9 ? 'danger' : frac >= 0.75 ? 'warn' : 'ok';
     const sparkColor = barTone === 'danger' ? '#ef4444' : barTone === 'warn' ? '#fbbf24' : '#22d3ee';
     const anyPaused = group.items.some(t => t.Paused);
@@ -159,7 +153,7 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                 </div>
 
                 <div className="proc-spark">
-                    <Sparkline data={history} color={sparkColor} ceiling={limit}/>
+                    <Sparkline data={history} color={sparkColor} ceiling={effectiveLimit}/>
                 </div>
 
                 <div className={`proc-status ${st.key}`}>{st.label}</div>
@@ -168,6 +162,15 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                     {anyPaused && (
                         <button className="icon-btn ok" title="Resume all" onClick={() => group.items.filter(t => t.Paused).forEach(t => onResume(t.Info.PID))}>
                             <Play/>
+                        </button>
+                    )}
+                    {groupCapped ? (
+                        <button className="icon-btn" title="Remove group memory cap" onClick={() => onUncapGroup(group.name)}>
+                            <Unlock/>
+                        </button>
+                    ) : (
+                        <button className="icon-btn" title="Cap this group's combined memory (keeps running, bounded)" onClick={() => onCapGroup(group.name, group.totalRSS)}>
+                            <Cap/>
                         </button>
                     )}
                     <button className="icon-btn" title="Snooze all 5 min" onClick={() => group.items.forEach(t => onSnooze(t.Info.PID))}>
@@ -191,8 +194,6 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                             onResume={onResume}
                             onKill={onKill}
                             onSnooze={onSnooze}
-                            onCap={onCap}
-                            onUncap={onUncap}
                         />
                     ))}
                 </div>
@@ -261,11 +262,11 @@ export default function Dashboard({onAddMore}) {
     }, []);
 
     const act = (fn) => (pid) => fn(pid);
-    const handleCap = (pid, currentBytes) => {
+    const handleCapGroup = (name, currentBytes) => {
         const gb = promptCapGB(currentBytes);
-        if (gb !== null) CapMemoryGB(pid, gb);
+        if (gb !== null) CapMemoryGroupGB(name, gb);
     };
-    const handleUncap = (pid) => UncapMemory(pid);
+    const handleUncapGroup = (name) => UncapMemoryGroup(name);
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
 
@@ -434,8 +435,8 @@ export default function Dashboard({onAddMore}) {
                                     onResume={act(Continue)}
                                     onKill={act(Kill)}
                                     onSnooze={act(IgnoreFor)}
-                                    onCap={handleCap}
-                                    onUncap={handleUncap}
+                                    onCapGroup={handleCapGroup}
+                                    onUncapGroup={handleUncapGroup}
                                 />
                             );
                         })}

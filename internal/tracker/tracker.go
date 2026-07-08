@@ -70,43 +70,63 @@ type Tracker struct {
 	// to step in, not to reclaim memory that's already committed.
 	SystemLimit uint64
 	items       map[int32]*Tracked
+	// groupCaps records which process names (lowercased) have a group-wide
+	// cgroup cap active, and at what combined ceiling — so Add can join a
+	// newly-appeared instance (e.g. a restarted process, or a rescan
+	// picking up one that just launched) into the existing cap.
+	groupCaps map[string]uint64
 }
 
 // New creates a Tracker with the given per-process memory threshold, in
 // bytes. SystemLimit defaults to 0 (disabled); set it directly to enable
 // the system-wide check.
 func New(limitBytes uint64) *Tracker {
-	return &Tracker{Limit: limitBytes, items: make(map[int32]*Tracked)}
+	return &Tracker{Limit: limitBytes, items: make(map[int32]*Tracked), groupCaps: make(map[string]uint64)}
 }
 
-// Add begins tracking a process. A no-op if it's already tracked.
+// Add begins tracking a process. A no-op if it's already tracked. If its
+// name already has a group memory cap active, it's immediately joined
+// into that shared cgroup too.
 func (t *Tracker) Add(info procutil.Info) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, ok := t.items[info.PID]; !ok {
-		t.items[info.PID] = &Tracked{Info: info}
+	if _, ok := t.items[info.PID]; ok {
+		return
 	}
+	tr := &Tracked{Info: info}
+	if capBytes, ok := t.groupCaps[strings.ToLower(info.Name)]; ok {
+		if err := cgroup.JoinGroup(info.Name, info.PID); err == nil {
+			tr.Capped = true
+			tr.CapBytes = capBytes
+		}
+	}
+	t.items[info.PID] = tr
 }
 
 // RemoveByName stops tracking every process with an exact (case-
-// insensitive) name match, resuming it if paused and removing any cgroup
-// cap first — used when the user unchecks a watched name, so nothing is
-// left frozen or capped behind after it's no longer being watched.
+// insensitive) name match, resuming it if paused and removing any group
+// memory cap first — used when the user unchecks a watched name, so
+// nothing is left frozen or capped behind after it's no longer watched.
 func (t *Tracker) RemoveByName(name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	lower := strings.ToLower(name)
+	var cappedPIDs []int32
 	for pid, tr := range t.items {
 		if strings.ToLower(tr.Info.Name) != lower {
 			continue
 		}
 		if tr.Capped {
-			_ = cgroup.Uncap(pid)
+			cappedPIDs = append(cappedPIDs, pid)
 		}
 		if tr.Paused {
 			_ = procutil.Resume(pid)
 		}
 		delete(t.items, pid)
+	}
+	if _, ok := t.groupCaps[lower]; ok {
+		delete(t.groupCaps, lower)
+		_ = cgroup.UncapGroup(name, cappedPIDs)
 	}
 }
 
@@ -150,10 +170,11 @@ func (t *Tracker) Refresh() []Alert {
 	for pid, tr := range t.items {
 		rss, err := procutil.GetMemory(pid)
 		if err != nil {
-			delete(t.items, pid) // process exited
-			if tr.Capped {
-				_ = cgroup.Uncap(pid) // clean up its now-orphaned cgroup dir
-			}
+			// Process exited: the kernel already drops dead tasks from
+			// cgroup.procs on its own, and the shared group dir (if any)
+			// stays put for its still-alive siblings, so nothing else to
+			// clean up here.
+			delete(t.items, pid)
 			continue
 		}
 		tr.Info.RSS = rss
@@ -220,58 +241,65 @@ func (t *Tracker) Continue(pid int32) {
 	}
 }
 
-// Kill sends SIGKILL and stops tracking the process.
+// Kill sends SIGKILL and stops tracking the process. If it was the last
+// member of a capped group, the group's cgroup is left in place (cheap,
+// and ready for the group to be re-populated) — only UncapGroup removes it.
 func (t *Tracker) Kill(pid int32) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if tr, ok := t.items[pid]; ok && tr.Capped {
-		_ = cgroup.Uncap(pid) // clean up its cgroup dir; the process is about to die anyway
-	}
 	_ = procutil.Terminate(pid)
 	delete(t.items, pid)
 }
 
-// Cap moves pid into its own cgroup with a hard memory ceiling at
-// capBytes (soft-throttled a bit before that via memory.high), so it
-// keeps running instead of being frozen — the kernel reclaims and
-// throttles its memory as it nears the cap, and only kills that one
-// process, contained to its own cgroup, if it truly can't stay under it.
-// Resumes the process first if it was paused, since the point is to let
-// it continue.
-func (t *Tracker) Cap(pid int32, capBytes uint64) error {
+// CapGroup caps every currently-tracked process named name at a combined
+// ceiling of capBytes, via one shared cgroup (see internal/cgroup) — the
+// point is to bound what a whole group of processes (all 27 "code"
+// windows, say) can use in total, not any single instance. They keep
+// running instead of being frozen; the kernel reclaims and throttles as
+// their combined usage nears the cap. Any newly-appeared instance of name
+// is joined automatically by Add. Resumes any paused members first, since
+// the point is to let them continue.
+func (t *Tracker) CapGroup(name string, capBytes uint64) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	tr, ok := t.items[pid]
-	if !ok {
-		return nil
-	}
-	if err := cgroup.Cap(pid, capBytes); err != nil {
+	if err := cgroup.CapGroup(name, capBytes); err != nil {
 		return err
 	}
-	if tr.Paused {
-		_ = procutil.Resume(pid)
-		tr.Paused = false
+	lower := strings.ToLower(name)
+	t.groupCaps[lower] = capBytes
+	for pid, tr := range t.items {
+		if strings.ToLower(tr.Info.Name) != lower {
+			continue
+		}
+		if err := cgroup.JoinGroup(name, pid); err != nil {
+			continue // best-effort: leave it out of the group rather than fail the whole call
+		}
+		if tr.Paused {
+			_ = procutil.Resume(pid)
+			tr.Paused = false
+		}
+		tr.Capped = true
+		tr.CapBytes = capBytes
 	}
-	tr.Capped = true
-	tr.CapBytes = capBytes
 	return nil
 }
 
-// Uncap removes a process's cgroup memory cap, returning it to plain
-// threshold-based tracking.
-func (t *Tracker) Uncap(pid int32) error {
+// UncapGroup removes name's group memory cap, returning its processes to
+// plain threshold-based tracking.
+func (t *Tracker) UncapGroup(name string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	tr, ok := t.items[pid]
-	if !ok {
-		return nil
+	lower := strings.ToLower(name)
+	delete(t.groupCaps, lower)
+	var pids []int32
+	for pid, tr := range t.items {
+		if strings.ToLower(tr.Info.Name) == lower {
+			pids = append(pids, pid)
+			tr.Capped = false
+			tr.CapBytes = 0
+		}
 	}
-	if err := cgroup.Uncap(pid); err != nil {
-		return err
-	}
-	tr.Capped = false
-	tr.CapBytes = 0
-	return nil
+	return cgroup.UncapGroup(name, pids)
 }
 
 // IgnoreFor resumes a paused process and suppresses further threshold

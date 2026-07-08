@@ -95,6 +95,57 @@ export function Gauge({value, max, ceiling = 0, size = 190, stroke = 14, unit, s
     );
 }
 
+// Donut is a full-circle ring showing one fraction (value/max) with a
+// gradient stroke, glow, and a big centred percentage. Used for the
+// "monitored share of in-use memory" readout.
+export function Donut({value, max, size = 148, stroke = 14, center, sub}) {
+    const cx = size / 2;
+    const cy = size / 2;
+    const r = (size - stroke) / 2 - 1;
+    const circ = TAU * r;
+    const frac = max > 0 ? Math.min(1, value / max) : 0;
+    const dashRef = useRef(null);
+    useEffect(() => {
+        const el = dashRef.current;
+        if (!el) return;
+        el.style.strokeDasharray = `${circ}`;
+        el.style.strokeDashoffset = `${circ}`;
+        const id = requestAnimationFrame(() => {
+            el.style.strokeDashoffset = `${circ * (1 - frac)}`;
+        });
+        return () => cancelAnimationFrame(id);
+    }, [frac, circ]);
+
+    return (
+        <div className="donut" style={{width: size, height: size}}>
+            <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+                <defs>
+                    <linearGradient id="donut-grad" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0%" stopColor="#22d3ee"/>
+                        <stop offset="100%" stopColor="#6366f1"/>
+                    </linearGradient>
+                </defs>
+                <circle cx={cx} cy={cy} r={r} className="donut-track" strokeWidth={stroke} fill="none"/>
+                <circle
+                    ref={dashRef}
+                    cx={cx} cy={cy} r={r}
+                    className="donut-fill"
+                    stroke="url(#donut-grad)"
+                    strokeWidth={stroke}
+                    strokeLinecap="round"
+                    fill="none"
+                    transform={`rotate(-90 ${cx} ${cy})`}
+                />
+            </svg>
+            <div className="donut-center">
+                <div className="donut-value">{(frac * 100).toFixed(0)}<span className="donut-pct">%</span></div>
+                {center && <div className="donut-label">{center}</div>}
+                {sub && <div className="donut-sub">{sub}</div>}
+            </div>
+        </div>
+    );
+}
+
 // smooth builds a Catmull-Rom → cubic-Bézier path through the points for a
 // flowing line instead of hard angular segments.
 function smooth(pts) {

@@ -15,7 +15,7 @@ import {
 } from '../../wailsjs/go/app/App';
 import {humanize} from '../format';
 import {useCountUp} from '../hooks';
-import {AreaChart, Gauge, Sparkline} from './charts';
+import {AreaChart, Donut, Gauge, Sparkline} from './charts';
 import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Skull, Unlock} from './icons';
 
 const MIB = 1024 * 1024;
@@ -269,6 +269,15 @@ export default function Dashboard({onAddMore}) {
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
 
+    // Combined resident memory of everything stasis watches, versus how much
+    // of total system usage that accounts for. RSS sums can nudge past
+    // reported used memory (shared pages counted per-process), so clamp.
+    const monitoredRSS = tracked.reduce((s, t) => s + t.Info.RSS, 0);
+    const monitoredOfUsed = Math.min(monitoredRSS, sysUsed || monitoredRSS);
+    const otherUsed = Math.max(0, sysUsed - monitoredOfUsed);
+    const free = sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0;
+    const seg = (b) => sysTotal > 0 ? `${Math.min(100, (b / sysTotal) * 100)}%` : '0%';
+
     // Roll every instance of a name (27 "code" processes, say) into one
     // row with a combined total, instead of making the user pick through
     // each PID individually.
@@ -343,6 +352,45 @@ export default function Dashboard({onAddMore}) {
                     <div className="chart-foot">
                         <span>live · sampled every {pollInterval}s</span>
                         {sysLimit > 0 && <span className="ceiling-note">— ceiling {humanize(sysLimit)}</span>}
+                    </div>
+                </div>
+            </section>
+
+            <section className="footprint">
+                <div className="card footprint-card">
+                    <div className="footprint-donut">
+                        <Donut
+                            value={monitoredOfUsed}
+                            max={sysUsed}
+                            center="of memory in use"
+                            sub={`${tracked.length} proc${tracked.length === 1 ? '' : 's'}`}
+                        />
+                    </div>
+                    <div className="footprint-body">
+                        <div className="footprint-head">
+                            <div className="card-title">Monitored footprint</div>
+                            <div className="footprint-lead">
+                                <AnimatedBytes bytes={monitoredRSS} className="lead"/>
+                                <span className="footprint-of">watched of</span>
+                                <AnimatedBytes bytes={sysUsed} className="lead dim"/>
+                                <span className="footprint-of">in use</span>
+                            </div>
+                        </div>
+
+                        <div className="stack-bar">
+                            <div className="stack-seg monitored" style={{width: seg(monitoredOfUsed)}}
+                                 title={`Monitored ${humanize(monitoredRSS)}`}/>
+                            <div className="stack-seg other" style={{width: seg(otherUsed)}}
+                                 title={`Other apps ${humanize(otherUsed)}`}/>
+                            <div className="stack-seg free" style={{width: seg(free)}}
+                                 title={`Free ${humanize(free)}`}/>
+                        </div>
+
+                        <div className="stack-legend">
+                            <span><i className="swatch monitored"/>Monitored <b>{humanize(monitoredRSS)}</b></span>
+                            <span><i className="swatch other"/>Other apps <b>{humanize(otherUsed)}</b></span>
+                            <span><i className="swatch free"/>Free <b>{humanize(free)}</b></span>
+                        </div>
                     </div>
                 </div>
             </section>

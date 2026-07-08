@@ -45,8 +45,10 @@ func main() {
 
 	err := wails.Run(&options.App{
 		Title:            "stasis",
-		Width:            1024,
-		Height:           768,
+		Width:            1280,
+		Height:           1000,
+		MinWidth:         1024,
+		MinHeight:        820,
 		StartHidden:      true,
 		AssetServer:      &assetserver.Options{Assets: assets},
 		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},

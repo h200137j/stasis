@@ -25,6 +25,13 @@ type Config struct {
 	// root would lose state and break its session, so restart is opt-in per
 	// known service.
 	RestartCommands map[string]string `json:"restartCommands"`
+	// BufferPoolPaths maps a lowercased process name to the path of its
+	// InnoDB/Aria buffer-pool dump file (e.g. "mysqld" ->
+	// "/opt/lampp/var/mysql/ib_buffer_pool"). Only names with an entry here
+	// get a "Clear buffer pool" button — truncating that file means the
+	// next clean restart comes up cold instead of immediately re-warming
+	// back to its old memory footprint.
+	BufferPoolPaths map[string]string `json:"bufferPoolPaths"`
 }
 
 func dir() (string, error) {

@@ -77,3 +77,7 @@ export const Reclaim = (p) => (
 export const Restart = (p) => (
     <svg {...base} {...p}><path d="M12 3v6"/><path d="M6.3 7.3a8 8 0 1 0 11.4 0"/></svg>
 );
+// Droplet = drain the on-disk buffer-pool dump so next restart comes up cold.
+export const Droplet = (p) => (
+    <svg {...base} {...p}><path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11Z"/><path d="M5 20h14"/></svg>
+);

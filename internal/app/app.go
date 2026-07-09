@@ -7,6 +7,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -42,6 +43,14 @@ var defaultRestartCommands = map[string]string{
 	"mariadbd": "/opt/lampp/lampp stopmysql && /opt/lampp/lampp startmysql",
 }
 
+// defaultBufferPoolPaths seeds the name -> buffer-pool-dump-file map on
+// first run, merged with anything the user added to config. Only names
+// present here show a "Clear buffer pool" button.
+var defaultBufferPoolPaths = map[string]string{
+	"mysqld":   "/opt/lampp/var/mysql/ib_buffer_pool",
+	"mariadbd": "/opt/lampp/var/mysql/ib_buffer_pool",
+}
+
 // App is bound to the Wails frontend: every exported method is callable
 // from JS, and ctx (once startup runs) lets it emit events back to it.
 type App struct {
@@ -55,6 +64,9 @@ type App struct {
 
 	restartMu       sync.Mutex
 	restartCommands map[string]string // lowercased name -> restart shell command
+
+	bufferPoolMu    sync.Mutex
+	bufferPoolPaths map[string]string // lowercased name -> buffer-pool-dump file path
 }
 
 // New creates an App with the given per-process memory threshold and
@@ -73,7 +85,7 @@ func New(limitBytes, reserveBytes uint64) *App {
 			t.SystemLimit = total - reserveBytes
 		}
 	}
-	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool), restartCommands: make(map[string]string)}
+	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool), restartCommands: make(map[string]string), bufferPoolPaths: make(map[string]string)}
 }
 
 // Startup is a Wails lifecycle hook: it loads the persisted watched-name
@@ -106,6 +118,16 @@ func (a *App) Startup(ctx context.Context) {
 		a.restartCommands[strings.ToLower(name)] = cmd
 	}
 	a.restartMu.Unlock()
+
+	// Buffer-pool paths: same seed-then-overlay pattern as restart commands.
+	a.bufferPoolMu.Lock()
+	for name, p := range defaultBufferPoolPaths {
+		a.bufferPoolPaths[strings.ToLower(name)] = p
+	}
+	for name, p := range cfg.BufferPoolPaths {
+		a.bufferPoolPaths[strings.ToLower(name)] = p
+	}
+	a.bufferPoolMu.Unlock()
 
 	a.autoTrackWatched()
 	go a.pollLoop()
@@ -179,7 +201,13 @@ func (a *App) SetWatchedNames(names []string) error {
 		restarts[k] = v
 	}
 	a.restartMu.Unlock()
-	return config.Save(config.Config{WatchedNames: list, RestartCommands: restarts})
+	a.bufferPoolMu.Lock()
+	bufferPools := make(map[string]string, len(a.bufferPoolPaths))
+	for k, v := range a.bufferPoolPaths {
+		bufferPools[k] = v
+	}
+	a.bufferPoolMu.Unlock()
+	return config.Save(config.Config{WatchedNames: list, RestartCommands: restarts, BufferPoolPaths: bufferPools})
 }
 
 // Shutdown is a Wails lifecycle hook: it resumes every paused process so
@@ -302,6 +330,38 @@ func (a *App) RestartService(name string) error {
 	out, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("restart %q failed: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// GetBufferPoolPaths returns the lowercased name -> buffer-pool-dump-file
+// map, so the frontend can show a "Clear buffer pool" button only for names
+// that have one configured.
+func (a *App) GetBufferPoolPaths() map[string]string {
+	a.bufferPoolMu.Lock()
+	defer a.bufferPoolMu.Unlock()
+	out := make(map[string]string, len(a.bufferPoolPaths))
+	for k, v := range a.bufferPoolPaths {
+		out[k] = v
+	}
+	return out
+}
+
+// ClearBufferPool truncates the configured buffer-pool-dump file for name
+// (matched case-insensitively) to zero bytes. It doesn't touch the running
+// process or its live memory — only the file the DB writes on clean
+// shutdown and reloads on next startup — so the effect is: next clean
+// restart comes up cold instead of immediately re-warming back to its old
+// memory footprint. Errors if the name has no configured path.
+func (a *App) ClearBufferPool(name string) error {
+	a.bufferPoolMu.Lock()
+	path, ok := a.bufferPoolPaths[strings.ToLower(name)]
+	a.bufferPoolMu.Unlock()
+	if !ok {
+		return fmt.Errorf("no buffer pool path configured for %q", name)
+	}
+	if err := os.Truncate(path, 0); err != nil {
+		return fmt.Errorf("clear buffer pool for %q: %w", name, err)
 	}
 	return nil
 }

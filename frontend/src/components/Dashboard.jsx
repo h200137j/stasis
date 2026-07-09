@@ -2,9 +2,11 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {
     CapMemoryGroupGB,
+    ClearBufferPool,
     Continue,
     EnterImportMode,
     ExitImportMode,
+    GetBufferPoolPaths,
     GetLimitBytes,
     GetRestartCommands,
     GetSystemLimitBytes,
@@ -21,7 +23,7 @@ import {
 import {humanize} from '../format';
 import {useCountUp} from '../hooks';
 import {AreaChart, Donut, Gauge, Sparkline} from './charts';
-import {Activity, Cap, Chevron, Chip, Clock, Pause, Play, Plus, Reclaim, Restart, Shield, Skull, Unlock} from './icons';
+import {Activity, Cap, Chevron, Chip, Clock, Droplet, Pause, Play, Plus, Reclaim, Restart, Shield, Skull, Unlock} from './icons';
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
@@ -141,7 +143,7 @@ function groupStatus(items) {
     return {key: 'tracking', label: 'Live'};
 }
 
-function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart}) {
+function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart, bufferPoolClearable, onClearBufferPool}) {
     const st = groupStatus(group.items);
     const rss = group.totalRSS;
     const groupProtected = group.items.some(t => t.Protected);
@@ -214,6 +216,11 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                             <Restart/>
                         </button>
                     )}
+                    {bufferPoolClearable && (
+                        <button className="icon-btn" title="Clear buffer pool dump (next clean restart comes up cold instead of re-warming)" onClick={() => onClearBufferPool(group.name)}>
+                            <Droplet/>
+                        </button>
+                    )}
                     <button className="icon-btn" title="Snooze all 5 min" onClick={() => group.items.forEach(t => onSnooze(t.Info.PID))}>
                         <Clock/>
                     </button>
@@ -252,6 +259,7 @@ export default function Dashboard({onAddMore}) {
     const [sysLimit, setSysLimit] = useState(0);
     const [sysHistory, setSysHistory] = useState([]);
     const [restartCmds, setRestartCmds] = useState({}); // lowercased name -> command
+    const [bufferPoolPaths, setBufferPoolPaths] = useState({}); // lowercased name -> dump file path
     const procHistory = useRef({}); // pid -> number[]
     const [, forceTick] = useState(0);
     const [expanded, setExpanded] = useState(new Set());
@@ -269,6 +277,7 @@ export default function Dashboard({onAddMore}) {
         GetSystemTotalBytes().then(setSysTotal);
         GetSystemLimitBytes().then(setSysLimit);
         GetRestartCommands().then(m => setRestartCmds(m || {}));
+        GetBufferPoolPaths().then(m => setBufferPoolPaths(m || {}));
         GetSystemUsedBytes().then(v => {
             setSysUsed(v);
             setSysHistory([v]);
@@ -332,6 +341,11 @@ export default function Dashboard({onAddMore}) {
     const handleRestart = (name) => {
         if (!window.confirm(`Restart "${name}"? This stops and starts the service — open connections and in-progress work will be dropped.`)) return;
         RestartService(name).catch(err => window.alert(String(err)));
+    };
+    // Only touches the on-disk dump file, not the live process — safe,
+    // no confirmation needed. Effect shows up on the service's next clean restart.
+    const handleClearBufferPool = (name) => {
+        ClearBufferPool(name).catch(err => window.alert(String(err)));
     };
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
@@ -508,6 +522,8 @@ export default function Dashboard({onAddMore}) {
                                     onReclaim={handleReclaim}
                                     restartable={!!restartCmds[g.name.toLowerCase()]}
                                     onRestart={handleRestart}
+                                    bufferPoolClearable={!!bufferPoolPaths[g.name.toLowerCase()]}
+                                    onClearBufferPool={handleClearBufferPool}
                                 />
                             );
                         })}

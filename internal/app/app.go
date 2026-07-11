@@ -7,6 +7,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"strings"
@@ -339,10 +340,8 @@ func (a *App) UncapMemoryGroup(name string) error {
 // compound command), so the frontend can show a "Restart service" button
 // only for those.
 func (a *App) GetRestartCommands() map[string]string {
-	out := make(map[string]string)
-	for k, v := range a.restartCommands {
-		out[k] = v
-	}
+	out := make(map[string]string, len(a.restartCommands)+len(a.stopCommands))
+	maps.Copy(out, a.restartCommands)
 	for k, stop := range a.stopCommands {
 		if start, ok := a.startCommands[k]; ok {
 			out[k] = stop + " && " + start

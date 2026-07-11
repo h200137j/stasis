@@ -178,6 +178,9 @@ func handleConn(ctx context.Context, c net.Conn, onShow func()) {
 			wailsRuntime.Quit(ctx)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		log.Println("tray: helper connection read error:", err)
+	}
 }
 
 // PushTracked sends the current tracked-process list to the tray helper so

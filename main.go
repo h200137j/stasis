@@ -87,7 +87,7 @@ func main() {
 			a.SetVisible(false)
 			return true
 		},
-		Bind: []interface{}{a},
+		Bind: []any{a},
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err.Error())

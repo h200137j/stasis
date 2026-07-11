@@ -162,6 +162,36 @@ func UncapGroup(name string, pids []int32) error {
 	return nil
 }
 
+// CleanupAll removes every leftover stasis group cgroup — from a previous
+// run that crashed or was SIGKILLed before its shutdown uncap ran — moving
+// any processes still inside back to the root cgroup first. Called once at
+// startup; a fresh run starts from "no caps active", matching its own
+// in-memory state.
+func CleanupAll() error {
+	entries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return nil // no stasis root at all: nothing to clean
+	}
+	if err != nil {
+		return fmt.Errorf("read cgroup root: %w", err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "group-") {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		if data, err := os.ReadFile(filepath.Join(dir, "cgroup.procs")); err == nil {
+			for _, line := range strings.Fields(string(data)) {
+				if pid, err := strconv.ParseUint(line, 10, 32); err == nil {
+					_ = writeFile("/sys/fs/cgroup/cgroup.procs", pid)
+				}
+			}
+		}
+		_ = os.Remove(dir)
+	}
+	return nil
+}
+
 func procAlive(pid int32) bool {
 	_, err := os.Stat(filepath.Join("/proc", strconv.Itoa(int(pid))))
 	return err == nil

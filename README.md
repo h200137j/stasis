@@ -2,110 +2,99 @@
 
 # ⏸️ stasis
 
-**Freeze runaway processes before the OOM killer does.**
+**Freeze, cap, or squeeze runaway processes before the OOM killer does.**
 
-An interactive TUI daemon for Ubuntu that watches selected processes' RSS memory
-and pauses (`SIGSTOP`) any that cross a configurable threshold — giving you a
-chance to intervene before the kernel's OOM killer steps in and picks the victim
-for you.
+A Wails (Go + React) desktop app for Ubuntu that lives in the system tray,
+watches selected process groups' RSS memory, and intervenes — SIGSTOP,
+cgroup v2 memory caps, kernel reclaim, or a protected "import mode" —
+before the kernel's OOM killer picks a victim for you.
 
 [![Go](https://img.shields.io/badge/Go-1.22-00ADD8?logo=go&logoColor=white)](https://go.dev)
-[![Bubble Tea](https://img.shields.io/badge/TUI-Bubble%20Tea-ff69b4)](https://github.com/charmbracelet/bubbletea)
+[![Wails](https://img.shields.io/badge/GUI-Wails%20v2-df0000)](https://wails.io)
 [![Platform](https://img.shields.io/badge/platform-Ubuntu%2FLinux-E95420?logo=ubuntu&logoColor=white)](#)
 
 </div>
 
 ---
 
-## Contents
-
-- [How it works](#how-it-works)
-- [Build](#build)
-- [Run](#run)
-- [Usage](#usage)
-- [Project layout](#project-layout)
-
----
-
 ## How it works
 
-1. **Pick** the processes you care about from a live, filterable list.
-2. **Watch** — stasis samples each tracked process's RSS every 2 seconds.
-3. **Freeze** — the instant one crosses your threshold, it's `SIGSTOP`'d
-   *synchronously*, before it can grab more memory.
-4. **Decide** — a full-screen alert lets you resume, kill, or temporarily
-   ignore the offender.
+- **Watch list** — pick process *names* (e.g. `mysqld`, `code`); every
+  running instance is grouped and auto-tracked, including ones that
+  restart under new PIDs. Persisted across runs.
+- **Per-process limit** (`--limit-gb`, default 2) — any single tracked
+  process crossing it is `SIGSTOP`'d synchronously and an alert pops the
+  window: resume, cap the group, snooze 5 min, or kill.
+- **System reserve** (`--reserve-gb`, default 2) — if total system usage
+  climbs past (total RAM − reserve), tracked processes that are *actively
+  growing* are paused to arrest the climb.
+- **Group caps** — cap a whole group's combined memory with one shared
+  cgroup v2 ceiling; the kernel throttles/reclaims instead of freezing.
+- **Reclaim** — push a group's cold pages to swap (`memory.reclaim`)
+  without pausing or killing anything.
+- **Import mode** — protect one group (full RAM, never paused/capped)
+  while every other tracked group gets squeezed to a small cap: the setup
+  for a huge DB import.
+- **Cold restart** (mysqld/mariadbd) — stop the service, truncate its
+  InnoDB buffer-pool dump *while it's down* (truncating while it runs gets
+  overwritten by the shutdown dump), start it again cold.
 
-No paused process is ever left frozen in the background: `ctrl+c`, an external
-`kill`/`SIGTERM`, or a clean quit all resume everything first.
-
----
+On quit, every paused process is resumed and every cap removed; a startup
+sweep also clears caps a crashed previous run left behind. Nothing stays
+frozen or squeezed behind your back.
 
 ## Build
 
 ```sh
-go mod tidy
-go build -o stasis .
+cd frontend && npm install && npm run build && cd ..
+go build -tags webkit2_41 -o build/bin/stasis .
 ```
+
+Or with the Wails CLI: `wails build -tags webkit2_41`.
 
 ## Run
 
-Requires **root** — it sends signals to arbitrary PIDs, including ones it
-doesn't own:
+Requires **root** (SIGSTOP/SIGKILL on arbitrary PIDs, cgroup writes), but
+must be started via `sudo` from your desktop session — the tray icon runs
+as your login user in a helper subprocess:
 
 ```sh
-sudo ./stasis --limit-gb 2
+sudo -E ./build/bin/stasis --limit-gb 2 --reserve-gb 2
 ```
 
-| Flag         | Default | Description                          |
-| ------------ | :-----: | ------------------------------------ |
-| `--limit-gb` |   `2`   | Per-process RSS threshold, in GiB.   |
+The window starts hidden in the tray (unless the tray is unavailable, in
+which case it shows). Closing the window hides it; only the tray's Quit
+actually exits.
 
----
+## Packaging
 
-## Usage
+`packaging/build-deb.sh 0.1.2` builds a .deb that installs to
+`/opt/stasis`, adds a desktop entry, and a sudoers rule so sudo-group
+members can launch it without a password. First packaged run installs a
+login autostart entry automatically (packaged binary only, marker-gated).
 
-### 🔍 Picker view — *start screen*
+## Configuration
 
-Lists every running process by RSS.
+| File | Owner | Contents |
+| ---- | ----- | -------- |
+| `~/.config/stasis/config.json` | you | `watchedNames` — the watch list |
+| `/etc/stasis/config.json` | root | `stopCommands`, `startCommands`, `restartCommands` (legacy compound), `bufferPoolPaths` |
 
-| Key             | Action                                    |
-| --------------- | ----------------------------------------- |
-| *type*          | Filter by process name                    |
-| `space` / `enter` | Toggle a process for monitoring         |
-| `ctrl+s`        | Start monitoring the selected processes   |
-| `r`             | Rescan the process table                  |
-| `q`             | Quit                                      |
-
-### 📊 Dashboard view
-
-Live table of tracked PIDs, RSS, and status — refreshed every 2 seconds.
-
-| Key | Action                                          |
-| --- | ----------------------------------------------- |
-| `b` | Back to picker (to add more processes)          |
-| `q` | Quit (resumes any paused processes first)       |
-
-### 🚨 Alert view
-
-Shown the instant a tracked process is paused for exceeding the threshold.
-
-| Key | Action                                                        |
-| --- | ------------------------------------------------------------- |
-| `c` | Continue — `SIGCONT`, resume monitoring                       |
-| `k` | Terminate — `SIGKILL`                                         |
-| `i` | Ignore this PID's threshold for 5 minutes (also resumes it)   |
-
-> **Safe shutdown:** `ctrl+c` at any time — or an external `kill`/`SIGTERM` —
-> resumes every paused process before quitting. Nothing stays frozen.
-
----
+Commands stasis executes as root are read **only** from compiled-in
+defaults (XAMPP mysqld/mariadbd) and the root-owned system config — never
+from your home directory, so nothing running as your user can plant a
+command that stasis would run as root.
 
 ## Project layout
 
-| Path                | Responsibility                                                                 |
-| ------------------- | ------------------------------------------------------------------------------ |
-| `main.go`           | Flag parsing, root check, signal handling, wires up the Bubble Tea program     |
-| `internal/procutil` | Process listing (gopsutil) and signal control (`SIGSTOP`/`SIGCONT`/`SIGKILL`)  |
-| `internal/tracker`  | Thread-safe tracked-process state, threshold checks, pause/resume/kill/ignore  |
-| `internal/ui`       | Bubble Tea state machine: picker → dashboard → alert                           |
+| Path                 | Responsibility                                                        |
+| -------------------- | --------------------------------------------------------------------- |
+| `main.go`            | Flags, root check, Wails window lifecycle, hide-to-tray wiring        |
+| `internal/app`       | Wails-bound backend: poll loop, watch list, restart/cold-restart      |
+| `internal/tracker`   | Tracked-PID state machine: limits, pause/resume, caps, import mode    |
+| `internal/cgroup`    | cgroup v2: group caps, reclaim, startup/shutdown cleanup              |
+| `internal/procutil`  | Process listing/scan, RSS reads, signals, system memory               |
+| `internal/tray`      | Root ↔ unprivileged tray-helper subprocess over a unix socket        |
+| `internal/autostart` | Self-installing login autostart entry (packaged binary only)          |
+| `internal/config`    | Split user/system config persistence                                  |
+| `frontend/`          | React dashboard: gauges, timelines, per-group rows and actions        |

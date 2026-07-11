@@ -33,7 +33,26 @@ type Tracked struct {
 	// running a large import). Set by EnterImportMode, cleared by
 	// ExitImportMode. See tracker.EnterImportMode.
 	Protected bool
+	// prevRSS is the RSS observed on the previous Refresh, used to tell
+	// which processes are actively growing when the system-wide limit is
+	// crossed. Zero means "no baseline yet" (treated as growing, since an
+	// unknown process is the riskier assumption under memory pressure).
+	prevRSS uint64
+	// grew records whether this process's RSS rose by at least
+	// growthEpsilon between the last two Refreshes (or has no baseline).
+	// Only valid within the Refresh that set it.
+	grew bool
 }
+
+// growthEpsilon is the minimum per-tick RSS increase that counts as
+// "actively growing" for the system-limit check, filtering out normal
+// allocator jitter.
+const growthEpsilon = 4 << 20 // 4 MiB
+
+// resumeGrace is how long a manual resume suppresses re-pausing. Without
+// it, resuming a process whose RSS is still over the limit gets it frozen
+// again on the very next tick, looping an alert at the user every second.
+const resumeGrace = 15 * time.Second
 
 // Reason identifies why an Alert was raised.
 type Reason string
@@ -106,7 +125,7 @@ func (t *Tracker) Add(info procutil.Info) {
 	if _, ok := t.items[info.PID]; ok {
 		return
 	}
-	tr := &Tracked{Info: info}
+	tr := &Tracked{Info: info, prevRSS: info.RSS}
 	lower := strings.ToLower(info.Name)
 	if t.importProtected != "" && lower == t.importProtected {
 		// Import mode is on for this name (e.g. mysqld restarted under a new
@@ -146,6 +165,33 @@ func (t *Tracker) RemoveByName(name string) {
 		delete(t.groupCaps, lower)
 		_ = cgroup.UncapGroup(name, cappedPIDs)
 	}
+	// Unwatching the group that import mode is protecting ends import mode:
+	// otherwise every other group stays squeezed with no protected row left
+	// in the UI to end it from, and re-watching the name later would
+	// silently re-protect it.
+	if lower == t.importProtected {
+		t.endImportLocked()
+	}
+}
+
+// endImportLocked uncaps exactly the groups EnterImportMode capped and
+// clears import state, without re-capping the protected group. Must be
+// called with t.mu held.
+func (t *Tracker) endImportLocked() {
+	for l, orig := range t.importCappedNames {
+		delete(t.groupCaps, l)
+		var pids []int32
+		for pid, tr := range t.items {
+			if strings.ToLower(tr.Info.Name) == l {
+				pids = append(pids, pid)
+				tr.Capped = false
+				tr.CapBytes = 0
+			}
+		}
+		_ = cgroup.UncapGroup(orig, pids)
+	}
+	t.importProtected = ""
+	t.importCappedNames = nil
 }
 
 // List returns a point-in-time snapshot of all tracked processes, sorted
@@ -157,11 +203,7 @@ func (t *Tracker) List() []Tracked {
 	for _, v := range t.items {
 		out = append(out, *v)
 	}
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].Info.PID < out[j-1].Info.PID; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Info.PID < out[j].Info.PID })
 	return out
 }
 
@@ -172,14 +214,19 @@ func (t *Tracker) List() []Tracked {
 //     process that now exceeds Limit is paused with SIGSTOP, and an Alert
 //     with ReasonProcessLimit is returned for it.
 //  2. System-wide: if SystemLimit is set and total system memory usage
-//     exceeds it, the largest remaining unpaused tracked processes are
-//     paused (largest RSS first) until usage is estimated back under the
-//     limit or there's nothing left to pause, each generating an Alert
-//     with ReasonSystemLimit.
+//     exceeds it, every eligible tracked process that is *actively
+//     growing* is paused, each generating an Alert with
+//     ReasonSystemLimit. Pausing frees no memory (SIGSTOP only stops
+//     further growth), so already-static processes are left alone —
+//     pausing them wouldn't bring usage down and would just cascade
+//     until everything tracked was frozen.
 //
 // Pausing happens synchronously inside this call, not after the UI
 // reacts, so a process is frozen the instant either condition is crossed.
-func (t *Tracker) Refresh() []Alert {
+//
+// The second return value is current system-wide memory usage in bytes
+// (0 if it couldn't be read), so callers don't have to re-read it.
+func (t *Tracker) Refresh() ([]Alert, uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -195,6 +242,8 @@ func (t *Tracker) Refresh() []Alert {
 			delete(t.items, pid)
 			continue
 		}
+		tr.grew = tr.prevRSS == 0 || rss > tr.prevRSS+growthEpsilon
+		tr.prevRSS = rss
 		tr.Info.RSS = rss
 
 		if tr.Protected || tr.Capped || tr.Paused || now.Before(tr.IgnoreUntil) {
@@ -207,55 +256,47 @@ func (t *Tracker) Refresh() []Alert {
 		}
 	}
 
-	alerts = append(alerts, t.enforceSystemLimit(now)...)
-	return alerts
+	var sysUsed uint64
+	if stat, err := procutil.SystemMemory(); err == nil {
+		sysUsed = stat.Used
+	}
+	alerts = append(alerts, t.enforceSystemLimit(now, sysUsed)...)
+	return alerts, sysUsed
 }
 
-// enforceSystemLimit pauses tracked processes, largest RSS first, until
-// system memory usage is estimated back under SystemLimit. Must be called
-// with t.mu already held.
-func (t *Tracker) enforceSystemLimit(now time.Time) []Alert {
-	if t.SystemLimit == 0 {
+// enforceSystemLimit pauses every eligible tracked process that grew since
+// the last Refresh, once usage is over SystemLimit. Each is paused at most
+// once per episode (Paused excludes it afterwards), so a sustained
+// over-limit condition doesn't emit a new wave of pauses every tick. Must
+// be called with t.mu already held.
+func (t *Tracker) enforceSystemLimit(now time.Time, used uint64) []Alert {
+	if t.SystemLimit == 0 || used == 0 || used <= t.SystemLimit {
 		return nil
 	}
-	stat, err := procutil.SystemMemory()
-	if err != nil || stat.Used <= t.SystemLimit {
-		return nil
-	}
-	needToFree := stat.Used - t.SystemLimit
-
-	candidates := make([]*Tracked, 0, len(t.items))
-	for _, tr := range t.items {
-		if !tr.Protected && !tr.Capped && !tr.Paused && !now.Before(tr.IgnoreUntil) {
-			candidates = append(candidates, tr)
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Info.RSS > candidates[j].Info.RSS })
-
 	var alerts []Alert
-	for _, tr := range candidates {
-		if needToFree == 0 {
-			break
+	for _, tr := range t.items {
+		if tr.Protected || tr.Capped || tr.Paused || now.Before(tr.IgnoreUntil) || !tr.grew {
+			continue
 		}
 		_ = procutil.Pause(tr.Info.PID)
 		tr.Paused = true
 		alerts = append(alerts, Alert{PID: tr.Info.PID, Name: tr.Info.Name, Usage: tr.Info.RSS, Limit: t.SystemLimit, Reason: ReasonSystemLimit})
-		if tr.Info.RSS >= needToFree {
-			needToFree = 0
-		} else {
-			needToFree -= tr.Info.RSS
-		}
 	}
 	return alerts
 }
 
 // Continue resumes a paused process (SIGCONT) and clears its paused flag.
+// It also grants a short grace period (resumeGrace) before threshold
+// checks apply again — the user just chose to let it run, and its RSS is
+// almost certainly still over the limit that got it paused, so without
+// the grace it would be re-frozen (with a fresh alert) on the next tick.
 func (t *Tracker) Continue(pid int32) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if tr, ok := t.items[pid]; ok {
 		_ = procutil.Resume(pid)
 		tr.Paused = false
+		tr.IgnoreUntil = time.Now().Add(resumeGrace)
 	}
 }
 
@@ -456,19 +497,8 @@ func (t *Tracker) ExitImportMode(name string, normalCapBytes uint64) error {
 		}
 	}
 
-	// Uncap only what import mode capped.
-	for l, orig := range t.importCappedNames {
-		delete(t.groupCaps, l)
-		var pids []int32
-		for pid, tr := range t.items {
-			if strings.ToLower(tr.Info.Name) == l {
-				pids = append(pids, pid)
-				tr.Capped = false
-				tr.CapBytes = 0
-			}
-		}
-		_ = cgroup.UncapGroup(orig, pids)
-	}
+	// Uncap only what import mode capped, and clear import state.
+	t.endImportLocked()
 
 	// Cap the previously-protected group at its normal off-import ceiling.
 	if err := cgroup.CapGroup(name, normalCapBytes); err == nil {
@@ -488,9 +518,6 @@ func (t *Tracker) ExitImportMode(name string, normalCapBytes uint64) error {
 			tr.CapBytes = normalCapBytes
 		}
 	}
-
-	t.importProtected = ""
-	t.importCappedNames = nil
 	return nil
 }
 
@@ -503,6 +530,38 @@ func (t *Tracker) IgnoreFor(pid int32, d time.Duration) {
 		_ = procutil.Resume(pid)
 		tr.Paused = false
 		tr.IgnoreUntil = time.Now().Add(d)
+	}
+}
+
+// UncapAll removes every active group cap (including ones import mode
+// created), moving members back to the root cgroup and deleting the group
+// dirs. Called on shutdown so caps don't silently outlive the app: a
+// leftover cgroup keeps enforcing memory.max with nobody managing or
+// displaying it, and a later stasis run would show those processes as
+// "Live" while the kernel still squeezed them.
+func (t *Tracker) UncapAll() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.endImportLocked()
+	for lower := range t.groupCaps {
+		var pids []int32
+		var orig string
+		for pid, tr := range t.items {
+			if strings.ToLower(tr.Info.Name) == lower {
+				pids = append(pids, pid)
+				orig = tr.Info.Name
+				tr.Capped = false
+				tr.CapBytes = 0
+			}
+		}
+		if orig == "" {
+			orig = lower // no live member; sanitize(lower) still hits the right dir
+		}
+		delete(t.groupCaps, lower)
+		_ = cgroup.UncapGroup(orig, pids)
+	}
+	for _, tr := range t.items {
+		tr.Protected = false
 	}
 }
 

@@ -55,6 +55,81 @@ func TestEnforceSystemLimitSkipsProtected(t *testing.T) {
 	}
 }
 
+// A process whose RSS is static must NOT be paused by the system-limit
+// enforcer: pausing frees no memory, so freezing non-growing processes
+// just cascades until everything tracked is frozen. Seeding prevRSS with
+// the current real RSS simulates a steady-state process (in production,
+// Add records the scan-time RSS as the baseline the same way).
+func TestEnforceSystemLimitSparesNonGrowing(t *testing.T) {
+	pid := spawnSleep(t)
+	rss, err := procutil.GetMemory(pid)
+	if err != nil {
+		t.Fatalf("GetMemory: %v", err)
+	}
+
+	tr := New(1 << 62)
+	tr.SystemLimit = 1 // always under pressure
+	tr.Add(procutil.Info{PID: pid, Name: "chrome", RSS: rss})
+
+	tr.Refresh()
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.items[pid].Paused {
+		t.Errorf("non-growing process was paused under system pressure; pausing it frees nothing and must be skipped")
+	}
+}
+
+// Continue must grant a grace period: without one, a resumed process whose
+// RSS is still over the limit is re-frozen on the very next Refresh,
+// looping an alert at the user every tick.
+func TestContinueGraceSuppressesRepause(t *testing.T) {
+	pid := spawnSleep(t)
+
+	tr := New(1) // limit = 1 byte → always over the per-process limit
+	tr.Add(procutil.Info{PID: pid, Name: "chrome"})
+
+	tr.Refresh() // pauses it
+	tr.mu.Lock()
+	if !tr.items[pid].Paused {
+		tr.mu.Unlock()
+		t.Fatalf("process not paused by first Refresh; test setup broken")
+	}
+	tr.mu.Unlock()
+
+	tr.Continue(pid)
+	tr.Refresh() // still over limit, but inside the resume grace
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.items[pid].Paused {
+		t.Errorf("process re-paused immediately after Continue; resume grace must suppress that")
+	}
+}
+
+// Unwatching the group import mode is protecting must end import mode —
+// otherwise every other group stays squeezed with no UI left to undo it,
+// and re-watching the name later would silently re-protect it.
+func TestRemoveByNameEndsImportMode(t *testing.T) {
+	pid := spawnSleep(t)
+	tr := New(1 << 62)
+	tr.Add(procutil.Info{PID: pid, Name: "mysqld"})
+	if err := tr.EnterImportMode("mysqld", 1<<30); err != nil {
+		t.Fatalf("EnterImportMode: %v", err)
+	}
+
+	tr.RemoveByName("mysqld")
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.importProtected != "" {
+		t.Errorf("importProtected = %q after RemoveByName, want empty", tr.importProtected)
+	}
+	if tr.importCappedNames != nil {
+		t.Errorf("importCappedNames not cleared after RemoveByName")
+	}
+}
+
 // A Protected process crossing the per-process Limit must not raise an alert or
 // get paused in Refresh.
 func TestRefreshSkipsProtectedPerProcess(t *testing.T) {
@@ -66,7 +141,7 @@ func TestRefreshSkipsProtectedPerProcess(t *testing.T) {
 	tr.items[pid].Protected = true
 	tr.mu.Unlock()
 
-	alerts := tr.Refresh()
+	alerts, _ := tr.Refresh()
 	for _, a := range alerts {
 		if a.PID == pid {
 			t.Errorf("protected process raised alert %+v; must be skipped", a)

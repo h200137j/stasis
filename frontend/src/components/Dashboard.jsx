@@ -2,7 +2,7 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {
     CapMemoryGroupGB,
-    ClearBufferPool,
+    ColdRestart,
     Continue,
     EnterImportMode,
     ExitImportMode,
@@ -143,7 +143,7 @@ function groupStatus(items) {
     return {key: 'tracking', label: 'Live'};
 }
 
-function GroupRow({group, limit, index, expanded, onToggleExpand, history, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart, bufferPoolClearable, onClearBufferPool}) {
+function GroupRow({group, limit, index, expanded, onToggleExpand, history, pidHistory, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart, coldRestartable, onColdRestart}) {
     const st = groupStatus(group.items);
     const rss = group.totalRSS;
     const groupProtected = group.items.some(t => t.Protected);
@@ -216,8 +216,8 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                             <Restart/>
                         </button>
                     )}
-                    {bufferPoolClearable && (
-                        <button className="icon-btn" title="Clear buffer pool dump (next clean restart comes up cold instead of re-warming)" onClick={() => onClearBufferPool(group.name)}>
+                    {coldRestartable && (
+                        <button className="icon-btn" title="Cold restart: stop, clear the buffer-pool dump, start — comes back up cold instead of re-warming" onClick={() => onColdRestart(group.name)}>
                             <Droplet/>
                         </button>
                     )}
@@ -238,7 +238,7 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, onRes
                             t={t}
                             index={i}
                             limit={limit}
-                            history={history}
+                            history={pidHistory(t.Info.PID)}
                             onResume={onResume}
                             onKill={onKill}
                             onSnooze={onSnooze}
@@ -313,7 +313,6 @@ export default function Dashboard({onAddMore}) {
         };
     }, []);
 
-    const act = (fn) => (pid) => fn(pid);
     const handleCapGroup = (name, currentBytes) => {
         const gb = promptCapGB(currentBytes);
         if (gb !== null) CapMemoryGroupGB(name, gb);
@@ -342,10 +341,12 @@ export default function Dashboard({onAddMore}) {
         if (!window.confirm(`Restart "${name}"? This stops and starts the service — open connections and in-progress work will be dropped.`)) return;
         RestartService(name).catch(err => window.alert(String(err)));
     };
-    // Only touches the on-disk dump file, not the live process — safe,
-    // no confirmation needed. Effect shows up on the service's next clean restart.
-    const handleClearBufferPool = (name) => {
-        ClearBufferPool(name).catch(err => window.alert(String(err)));
+    // Cold restart stops the service, truncates the buffer-pool dump while
+    // it's down (truncating while it runs gets overwritten by the shutdown
+    // dump), then starts it — destructive like a restart, so confirm.
+    const handleColdRestart = (name) => {
+        if (!window.confirm(`Cold-restart "${name}"? This stops the service, clears its buffer-pool dump, and starts it again — it will come back up cold, and open connections / in-progress work will be dropped.`)) return;
+        ColdRestart(name).catch(err => window.alert(String(err)));
     };
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
@@ -512,18 +513,19 @@ export default function Dashboard({onAddMore}) {
                                     expanded={expanded.has(key)}
                                     onToggleExpand={() => toggleExpand(key)}
                                     history={groupHistory(g)}
-                                    onResume={act(Continue)}
-                                    onKill={act(Kill)}
-                                    onSnooze={act(IgnoreFor)}
+                                    pidHistory={(pid) => procHistory.current[pid] || []}
+                                    onResume={Continue}
+                                    onKill={Kill}
+                                    onSnooze={IgnoreFor}
                                     onCapGroup={handleCapGroup}
                                     onUncapGroup={handleUncapGroup}
                                     onEnterImport={handleEnterImport}
                                     onExitImport={handleExitImport}
                                     onReclaim={handleReclaim}
-                                    restartable={!!restartCmds[g.name.toLowerCase()]}
+                                    restartable={!!restartCmds[key]}
                                     onRestart={handleRestart}
-                                    bufferPoolClearable={!!bufferPoolPaths[g.name.toLowerCase()]}
-                                    onClearBufferPool={handleClearBufferPool}
+                                    coldRestartable={!!bufferPoolPaths[key]}
+                                    onColdRestart={handleColdRestart}
                                 />
                             );
                         })}

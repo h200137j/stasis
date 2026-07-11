@@ -5,7 +5,10 @@ package procutil
 
 import (
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/shirou/gopsutil/v3/process"
 )
@@ -42,6 +45,67 @@ func ListProcesses() ([]Info, error) {
 
 	sort.Slice(infos, func(i, j int) bool { return infos[i].RSS > infos[j].RSS })
 	return infos, nil
+}
+
+// FindByNames returns every running process whose name (lowercased) is a
+// key of names. It's the cheap periodic-rescan path: it reads only
+// /proc/<pid>/comm per process, and touches memory info just for matches —
+// unlike ListProcesses, which reads name + memory for every process on the
+// system and sorts them. comm truncates names to 15 bytes, so for a
+// 15-byte comm that prefixes a watched name it falls back to gopsutil's
+// full name resolution before deciding.
+func FindByNames(names map[string]bool) []Info {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var out []Info
+	for _, e := range entries {
+		pid64, err := strconv.ParseUint(e.Name(), 10, 32)
+		if err != nil {
+			continue // not a PID dir
+		}
+		pid := int32(pid64)
+		comm, err := os.ReadFile("/proc/" + e.Name() + "/comm")
+		if err != nil {
+			continue // vanished mid-scan or unreadable
+		}
+		name := strings.TrimSpace(string(comm))
+		if name == "" {
+			continue
+		}
+		if !names[strings.ToLower(name)] {
+			// comm is truncated to 15 bytes; a 15-byte comm that prefixes a
+			// watched name may really be that longer process.
+			if len(name) != 15 || !anyHasPrefix(names, strings.ToLower(name)) {
+				continue
+			}
+			p, err := process.NewProcess(pid)
+			if err != nil {
+				continue
+			}
+			full, err := p.Name()
+			if err != nil || !names[strings.ToLower(full)] {
+				continue
+			}
+			name = full
+		}
+		rss, err := GetMemory(pid)
+		if err != nil {
+			continue
+		}
+		out = append(out, Info{PID: pid, Name: name, RSS: rss})
+	}
+	return out
+}
+
+func anyHasPrefix(names map[string]bool, prefix string) bool {
+	for n := range names {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetMemory re-reads current RSS for a single PID. Used by the dashboard's

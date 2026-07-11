@@ -1,1 +1,1 @@
-%sudo ALL=(root) NOPASSWD: /opt/stasis/stasis
+%sudo ALL=(root) NOPASSWD:SETENV: /opt/stasis/stasis

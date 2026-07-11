@@ -30,11 +30,19 @@ func userHomeAndIDs() (home string, uid, gid int, ok bool) {
 	return u.HomeDir, uid, gid, true
 }
 
+// packagedExe is where the .deb installs the binary — the only path the
+// packaged sudoers rule (NOPASSWD) covers, and therefore the only one an
+// autostart entry can launch without a password prompt at login (which
+// has no terminal to answer it, so sudo would just fail silently).
+const packagedExe = "/opt/stasis/stasis"
+
 // EnsureInstalled writes a login autostart .desktop entry for the
 // currently-running binary, once. No-op if it's already been done (marker
-// file present) or if we can't resolve the original login user (e.g. not
-// launched via sudo). Errors are non-fatal to the caller — this is a
-// convenience, not core functionality.
+// file present), if we can't resolve the original login user (e.g. not
+// launched via sudo), or if this isn't the packaged binary — a dev build's
+// path isn't in sudoers, so its autostart entry could never launch.
+// Errors are non-fatal to the caller — this is a convenience, not core
+// functionality.
 func EnsureInstalled() error {
 	home, uid, gid, ok := userHomeAndIDs()
 	if !ok {
@@ -50,6 +58,9 @@ func EnsureInstalled() error {
 	if err != nil {
 		return fmt.Errorf("resolve own executable path: %w", err)
 	}
+	if exe != packagedExe {
+		return nil // dev build: don't install an entry that can't start
+	}
 
 	autostartDir := filepath.Join(home, ".config", "autostart")
 	if err := os.MkdirAll(autostartDir, 0755); err != nil {
@@ -62,7 +73,7 @@ func EnsureInstalled() error {
 Type=Application
 Name=stasis
 Comment=Memory monitor that pauses runaway processes
-Exec=sudo -E "%s"
+Exec=sudo --preserve-env=DISPLAY,WAYLAND_DISPLAY,XDG_RUNTIME_DIR,XAUTHORITY,DBUS_SESSION_BUS_ADDRESS %s
 Icon=%s
 Terminal=false
 X-GNOME-Autostart-enabled=true

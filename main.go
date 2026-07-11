@@ -62,7 +62,13 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
 		OnStartup: func(ctx context.Context) {
 			a.Startup(ctx)
-			tray.StartParent(ctx)
+			trayRunning := tray.StartParent(ctx, func() { a.SetVisible(true) })
+			if !trayRunning {
+				// No tray icon means nothing could ever reveal a hidden
+				// window — show it instead of starting invisible.
+				wailsRuntime.WindowShow(ctx)
+				a.SetVisible(true)
+			}
 		},
 		OnShutdown: func(ctx context.Context) {
 			tray.Stop()
@@ -78,6 +84,7 @@ func main() {
 				return false
 			}
 			wailsRuntime.WindowHide(ctx)
+			a.SetVisible(false)
 			return true
 		},
 		Bind: []interface{}{a},

@@ -53,15 +53,3 @@ export function useCountUp(value, duration = 600) {
     }, [value, duration]);
     return display;
 }
-
-// useHistory keeps a rolling window of the last `cap` values pushed to it.
-// Used to build the live system-memory time series from streamed events.
-export function useHistory(cap = 60) {
-    const [series, setSeries] = useState([]);
-    const push = (v) => setSeries(prev => {
-        const next = prev.length >= cap ? prev.slice(prev.length - cap + 1) : prev.slice();
-        next.push(v);
-        return next;
-    });
-    return [series, push];
-}

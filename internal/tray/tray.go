@@ -79,34 +79,37 @@ func socketPath() (string, error) {
 }
 
 // StartParent launches the unprivileged tray-helper subprocess and listens
-// for its commands. If SUDO_USER isn't set (stasis wasn't launched via
-// `sudo`, so there's no unprivileged user to drop to) or XDG_RUNTIME_DIR is
-// missing, it logs a warning and skips the tray entirely rather than
-// failing startup — the window just stays visible with no tray icon.
-func StartParent(ctx context.Context) {
+// for its commands, reporting whether the tray is actually running. If
+// SUDO_USER isn't set (stasis wasn't launched via `sudo`, so there's no
+// unprivileged user to drop to) or XDG_RUNTIME_DIR is missing, it logs a
+// warning and returns false — the caller should show the window instead,
+// since with no tray icon there'd be no way to ever reveal it. onShow is
+// called whenever the tray's Show item reveals the window, so the app can
+// track visibility.
+func StartParent(ctx context.Context, onShow func()) bool {
 	sockPath, err := socketPath()
 	if err != nil {
 		log.Println("tray: disabled:", err)
-		return
+		return false
 	}
 	sudoUser := os.Getenv("SUDO_USER")
 	if sudoUser == "" {
 		log.Println("tray: disabled: not launched via sudo, no unprivileged user to run the tray icon as")
-		return
+		return false
 	}
 
 	os.Remove(sockPath) // clear a stale socket from a previous unclean exit
 	l, err := net.Listen("unix", sockPath)
 	if err != nil {
 		log.Println("tray: disabled: failed to listen on", sockPath, err)
-		return
+		return false
 	}
 	// Listener is created by root; the helper connects as the unprivileged
 	// login user, so it needs write access to the socket too.
 	if err := os.Chmod(sockPath, 0777); err != nil {
 		log.Println("tray: disabled: failed to chmod", sockPath, err)
 		l.Close()
-		return
+		return false
 	}
 	listener = l
 
@@ -115,7 +118,7 @@ func StartParent(ctx context.Context) {
 		log.Println("tray: disabled: could not resolve own executable path:", err)
 		l.Close()
 		listener = nil
-		return
+		return false
 	}
 
 	helper = exec.Command("sudo", "-u", sudoUser, "env",
@@ -132,23 +135,24 @@ func StartParent(ctx context.Context) {
 		l.Close()
 		listener = nil
 		helper = nil
-		return
+		return false
 	}
 
-	go acceptLoop(ctx, l)
+	go acceptLoop(ctx, l, onShow)
+	return true
 }
 
-func acceptLoop(ctx context.Context, l net.Listener) {
+func acceptLoop(ctx context.Context, l net.Listener, onShow func()) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
 			return // listener closed, Stop() was called
 		}
-		go handleConn(ctx, conn)
+		go handleConn(ctx, conn, onShow)
 	}
 }
 
-func handleConn(ctx context.Context, c net.Conn) {
+func handleConn(ctx context.Context, c net.Conn, onShow func()) {
 	connMu.Lock()
 	conn = c
 	connMu.Unlock()
@@ -166,6 +170,9 @@ func handleConn(ctx context.Context, c net.Conn) {
 		switch scanner.Text() {
 		case cmdShow:
 			wailsRuntime.WindowShow(ctx)
+			if onShow != nil {
+				onShow()
+			}
 		case cmdQuit:
 			quitRequested.Store(true)
 			wailsRuntime.Quit(ctx)

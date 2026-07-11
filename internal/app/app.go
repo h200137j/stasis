@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"stasis/internal/cgroup"
 	"stasis/internal/config"
 	"stasis/internal/procutil"
 	"stasis/internal/tracker"
@@ -31,21 +33,28 @@ const (
 // the user can uncheck these in the picker like anything else.
 var defaultWatchedNames = []string{"mysqld", "mariadbd", "mysql"}
 
-// defaultRestartCommands seeds the name -> restart-command map on first run.
-// Only names present here (merged with anything the user added to config)
-// show a "Restart service" button. Restart is opt-in per known service
-// because a generic kill-and-relaunch of a GUI app from root loses its state
-// and can't reattach to the user's desktop session.
-// XAMPP's lampp has no "restartmysql" subcommand — only stop/start — so the
-// restart is a stop-then-start compound.
-var defaultRestartCommands = map[string]string{
-	"mysqld":   "/opt/lampp/lampp stopmysql && /opt/lampp/lampp startmysql",
-	"mariadbd": "/opt/lampp/lampp stopmysql && /opt/lampp/lampp startmysql",
+// defaultStopCommands / defaultStartCommands seed the per-service control
+// commands, overlaid by the root-owned system config (see internal/config —
+// these run as root, so they are never read from the user's home). Only
+// names with both get a "Restart service" button; restart is opt-in per
+// known service because a generic kill-and-relaunch of a GUI app from root
+// loses its state and can't reattach to the user's desktop session.
+// Stop and start are separate (not one "stop && start" string) so cold
+// restart can truncate the buffer-pool dump file between them — the only
+// point in a clean restart where truncation actually sticks.
+var defaultStopCommands = map[string]string{
+	"mysqld":   "/opt/lampp/lampp stopmysql",
+	"mariadbd": "/opt/lampp/lampp stopmysql",
 }
 
-// defaultBufferPoolPaths seeds the name -> buffer-pool-dump-file map on
-// first run, merged with anything the user added to config. Only names
-// present here show a "Clear buffer pool" button.
+var defaultStartCommands = map[string]string{
+	"mysqld":   "/opt/lampp/lampp startmysql",
+	"mariadbd": "/opt/lampp/lampp startmysql",
+}
+
+// defaultBufferPoolPaths seeds the name -> buffer-pool-dump-file map,
+// overlaid by the system config. Names present here (that also have
+// stop/start commands) get a "Cold restart" button.
 var defaultBufferPoolPaths = map[string]string{
 	"mysqld":   "/opt/lampp/var/mysql/ib_buffer_pool",
 	"mariadbd": "/opt/lampp/var/mysql/ib_buffer_pool",
@@ -59,14 +68,22 @@ type App struct {
 	limit       uint64
 	systemTotal uint64
 
+	// visible mirrors whether the window is currently shown. While hidden
+	// (the normal tray-resident state), per-tick UI events are skipped so
+	// the webview isn't rendering charts nobody can see; alerts still go
+	// through (and show the window).
+	visible atomic.Bool
+
 	namesMu      sync.Mutex
 	watchedNames map[string]bool // lowercased exact process names
 
-	restartMu       sync.Mutex
-	restartCommands map[string]string // lowercased name -> restart shell command
-
-	bufferPoolMu    sync.Mutex
-	bufferPoolPaths map[string]string // lowercased name -> buffer-pool-dump file path
+	// Command/path maps are built once in Startup (defaults overlaid by the
+	// root-owned system config) and read-only afterwards, so they need no
+	// locking. All keys are lowercased process names.
+	stopCommands    map[string]string
+	startCommands   map[string]string
+	restartCommands map[string]string // legacy single-string "stop && start" form
+	bufferPoolPaths map[string]string
 }
 
 // New creates an App with the given per-process memory threshold and
@@ -85,7 +102,13 @@ func New(limitBytes, reserveBytes uint64) *App {
 			t.SystemLimit = total - reserveBytes
 		}
 	}
-	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool), restartCommands: make(map[string]string), bufferPoolPaths: make(map[string]string)}
+	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool)}
+}
+
+// SetVisible records whether the window is currently shown. Called from
+// main's OnBeforeClose hook (hide) and the tray's Show handler.
+func (a *App) SetVisible(v bool) {
+	a.visible.Store(v)
 }
 
 // Startup is a Wails lifecycle hook: it loads the persisted watched-name
@@ -95,6 +118,11 @@ func New(limitBytes, reserveBytes uint64) *App {
 // shown.
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+
+	// A previous run that crashed (or was SIGKILLed) never got to uncap its
+	// groups; sweep any leftover stasis cgroups so processes aren't still
+	// silently squeezed by a cap this run doesn't know about.
+	_ = cgroup.CleanupAll()
 
 	cfg, _ := config.Load()
 
@@ -108,47 +136,48 @@ func (a *App) Startup(ctx context.Context) {
 	}
 	a.namesMu.Unlock()
 
-	// Restart commands: built-in defaults, overlaid by anything the user
-	// added or changed in config (config wins on a key collision).
-	a.restartMu.Lock()
-	for name, cmd := range defaultRestartCommands {
-		a.restartCommands[strings.ToLower(name)] = cmd
-	}
-	for name, cmd := range cfg.RestartCommands {
-		a.restartCommands[strings.ToLower(name)] = cmd
-	}
-	a.restartMu.Unlock()
-
-	// Buffer-pool paths: same seed-then-overlay pattern as restart commands.
-	a.bufferPoolMu.Lock()
-	for name, p := range defaultBufferPoolPaths {
-		a.bufferPoolPaths[strings.ToLower(name)] = p
-	}
-	for name, p := range cfg.BufferPoolPaths {
-		a.bufferPoolPaths[strings.ToLower(name)] = p
-	}
-	a.bufferPoolMu.Unlock()
+	// Privileged command/path maps: compiled-in defaults overlaid by the
+	// root-owned system config (system config wins on a key collision).
+	// Built once here, read-only afterwards.
+	a.stopCommands = mergeLower(defaultStopCommands, cfg.StopCommands)
+	a.startCommands = mergeLower(defaultStartCommands, cfg.StartCommands)
+	a.restartCommands = mergeLower(nil, cfg.RestartCommands)
+	a.bufferPoolPaths = mergeLower(defaultBufferPoolPaths, cfg.BufferPoolPaths)
 
 	a.autoTrackWatched()
 	go a.pollLoop()
+}
+
+// mergeLower copies defaults then overlay into a new map, lowercasing keys.
+func mergeLower(defaults, overlay map[string]string) map[string]string {
+	out := make(map[string]string, len(defaults)+len(overlay))
+	for k, v := range defaults {
+		out[strings.ToLower(k)] = v
+	}
+	for k, v := range overlay {
+		out[strings.ToLower(k)] = v
+	}
+	return out
 }
 
 // autoTrackWatched scans running processes and starts tracking any whose
 // name (case-insensitive, exact) is in the watched set and aren't already
 // tracked. Called on startup and periodically from pollLoop so monitoring
 // stays on even if a watched process (e.g. mysqld) restarts under a new
-// PID later.
+// PID later. Uses the cheap name-only scan (procutil.FindByNames) rather
+// than a full ListProcesses, since this runs every few seconds.
 func (a *App) autoTrackWatched() {
-	infos, err := procutil.ListProcesses()
-	if err != nil {
+	a.namesMu.Lock()
+	names := make(map[string]bool, len(a.watchedNames))
+	for n := range a.watchedNames {
+		names[n] = true
+	}
+	a.namesMu.Unlock()
+	if len(names) == 0 {
 		return
 	}
-	a.namesMu.Lock()
-	defer a.namesMu.Unlock()
-	for _, info := range infos {
-		if a.watchedNames[strings.ToLower(info.Name)] {
-			a.tracker.Add(info)
-		}
+	for _, info := range procutil.FindByNames(names) {
+		a.tracker.Add(info)
 	}
 }
 
@@ -195,27 +224,16 @@ func (a *App) SetWatchedNames(names []string) error {
 	for n := range next {
 		list = append(list, n)
 	}
-	a.restartMu.Lock()
-	restarts := make(map[string]string, len(a.restartCommands))
-	for k, v := range a.restartCommands {
-		restarts[k] = v
-	}
-	a.restartMu.Unlock()
-	a.bufferPoolMu.Lock()
-	bufferPools := make(map[string]string, len(a.bufferPoolPaths))
-	for k, v := range a.bufferPoolPaths {
-		bufferPools[k] = v
-	}
-	a.bufferPoolMu.Unlock()
-	return config.Save(config.Config{WatchedNames: list, RestartCommands: restarts, BufferPoolPaths: bufferPools})
+	return config.SaveWatchedNames(list)
 }
 
-// Shutdown is a Wails lifecycle hook: it resumes every paused process so
-// the app never leaves one permanently frozen in the background, mirroring
-// the TUI's Ctrl+C handler / OS-signal handler / dashboard-quit handler,
-// which are consolidated here into a single call site.
+// Shutdown is a Wails lifecycle hook: it resumes every paused process and
+// removes every group cap, so quitting stasis never leaves a process
+// frozen or a kernel memory ceiling silently enforced with nobody
+// managing it.
 func (a *App) Shutdown(ctx context.Context) {
 	a.tracker.ResumeAllPaused()
+	a.tracker.UncapAll()
 }
 
 // autoTrackRescanEvery controls how often pollLoop rescans for new
@@ -239,15 +257,29 @@ func (a *App) pollLoop() {
 		if tick%autoTrackRescanEvery == 0 {
 			a.autoTrackWatched()
 		}
-		alerts := a.tracker.Refresh()
+		alerts, sysUsed := a.tracker.Refresh()
 		list := a.tracker.List()
-		runtime.EventsEmit(a.ctx, "tracker:update", list)
+		tray.PushTracked(toTraySummaries(list))
+
+		// An alert means a process just got frozen and is waiting on a
+		// human decision — surface the window even if it was hidden in
+		// the tray, or the alert would sit unseen indefinitely.
+		if len(alerts) > 0 && !a.visible.Load() {
+			runtime.WindowShow(a.ctx)
+			a.visible.Store(true)
+		}
+		// Per-tick chart/table updates only matter while the window is
+		// visible; while hidden in the tray, skipping them keeps the
+		// webview from re-rendering charts nobody can see. Alerts are
+		// emitted unconditionally (the window was just shown above).
+		if a.visible.Load() {
+			runtime.EventsEmit(a.ctx, "tracker:update", list)
+			if sysUsed > 0 {
+				runtime.EventsEmit(a.ctx, "system:update", sysUsed)
+			}
+		}
 		for _, alert := range alerts {
 			runtime.EventsEmit(a.ctx, "tracker:alert", alert)
-		}
-		tray.PushTracked(toTraySummaries(list))
-		if stat, err := procutil.SystemMemory(); err == nil {
-			runtime.EventsEmit(a.ctx, "system:update", stat.Used)
 		}
 	}
 }
@@ -302,68 +334,102 @@ func (a *App) UncapMemoryGroup(name string) error {
 	return a.tracker.UncapGroup(name)
 }
 
-// GetRestartCommands returns the lowercased name -> restart-command map, so
-// the frontend can show a "Restart service" button only for names that have
-// one configured.
+// GetRestartCommands returns a lowercased name -> display-command map for
+// every name that can be restarted (a stop+start pair, or a legacy
+// compound command), so the frontend can show a "Restart service" button
+// only for those.
 func (a *App) GetRestartCommands() map[string]string {
-	a.restartMu.Lock()
-	defer a.restartMu.Unlock()
-	out := make(map[string]string, len(a.restartCommands))
+	out := make(map[string]string)
 	for k, v := range a.restartCommands {
 		out[k] = v
 	}
+	for k, stop := range a.stopCommands {
+		if start, ok := a.startCommands[k]; ok {
+			out[k] = stop + " && " + start
+		}
+	}
 	return out
 }
 
-// RestartService runs the configured restart command for name (matched case-
-// insensitively), cleanly stopping and starting that service — e.g. mysqld
-// via its XAMPP wrapper. Errors if the name has no configured command, or if
-// the command fails (its combined output is included). Blocks until the
-// restart command returns.
-func (a *App) RestartService(name string) error {
-	a.restartMu.Lock()
-	cmdStr, ok := a.restartCommands[strings.ToLower(name)]
-	a.restartMu.Unlock()
-	if !ok {
-		return fmt.Errorf("no restart command configured for %q", name)
-	}
+func runShell(what, cmdStr string) error {
 	out, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("restart %q failed: %w: %s", name, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s failed: %w: %s", what, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
+// RestartService cleanly stops and starts the named service (matched case-
+// insensitively) — e.g. mysqld via its XAMPP wrapper. Prefers the
+// stop+start command pair; falls back to a legacy compound restart command.
+// Blocks until done.
+func (a *App) RestartService(name string) error {
+	lower := strings.ToLower(name)
+	stop, hasStop := a.stopCommands[lower]
+	start, hasStart := a.startCommands[lower]
+	if hasStop && hasStart {
+		if err := runShell("stop "+name, stop); err != nil {
+			return err
+		}
+		return runShell("start "+name, start)
+	}
+	if cmdStr, ok := a.restartCommands[lower]; ok {
+		return runShell("restart "+name, cmdStr)
+	}
+	return fmt.Errorf("no restart command configured for %q", name)
+}
+
 // GetBufferPoolPaths returns the lowercased name -> buffer-pool-dump-file
-// map, so the frontend can show a "Clear buffer pool" button only for names
-// that have one configured.
+// map, limited to names that can actually be cold-restarted (a stop+start
+// pair is also configured), so the frontend shows the "Cold restart"
+// button only where it will work.
 func (a *App) GetBufferPoolPaths() map[string]string {
-	a.bufferPoolMu.Lock()
-	defer a.bufferPoolMu.Unlock()
-	out := make(map[string]string, len(a.bufferPoolPaths))
+	out := make(map[string]string)
 	for k, v := range a.bufferPoolPaths {
+		if _, ok := a.stopCommands[k]; !ok {
+			continue
+		}
+		if _, ok := a.startCommands[k]; !ok {
+			continue
+		}
 		out[k] = v
 	}
 	return out
 }
 
-// ClearBufferPool truncates the configured buffer-pool-dump file for name
-// (matched case-insensitively) to zero bytes. It doesn't touch the running
-// process or its live memory — only the file the DB writes on clean
-// shutdown and reloads on next startup — so the effect is: next clean
-// restart comes up cold instead of immediately re-warming back to its old
-// memory footprint. Errors if the name has no configured path.
-func (a *App) ClearBufferPool(name string) error {
-	a.bufferPoolMu.Lock()
-	path, ok := a.bufferPoolPaths[strings.ToLower(name)]
-	a.bufferPoolMu.Unlock()
+// ColdRestart restarts the named service with its buffer-pool dump file
+// truncated *between* stop and start, so it comes back up cold instead of
+// re-warming to its old memory footprint. The ordering is the whole point:
+// MySQL/MariaDB re-dump the buffer pool during clean shutdown
+// (innodb_buffer_pool_dump_at_shutdown is ON by default), so truncating
+// the file while the service is running gets silently overwritten — the
+// truncation only sticks if it happens after the stop completes.
+func (a *App) ColdRestart(name string) error {
+	lower := strings.ToLower(name)
+	path, ok := a.bufferPoolPaths[lower]
 	if !ok {
 		return fmt.Errorf("no buffer pool path configured for %q", name)
 	}
-	if err := os.Truncate(path, 0); err != nil {
-		return fmt.Errorf("clear buffer pool for %q: %w", name, err)
+	stop, hasStop := a.stopCommands[lower]
+	start, hasStart := a.startCommands[lower]
+	if !hasStop || !hasStart {
+		return fmt.Errorf("cold restart needs separate stop/start commands for %q (a compound restart command can't have the truncation inserted mid-way)", name)
 	}
-	return nil
+	if err := runShell("stop "+name, stop); err != nil {
+		return err
+	}
+	// Service is down: the shutdown dump has been written, nothing will
+	// rewrite the file before startup reads it. A missing file is already
+	// "cold" — not an error.
+	if err := os.Truncate(path, 0); err != nil && !os.IsNotExist(err) {
+		// Still bring the service back up before reporting.
+		startErr := runShell("start "+name, start)
+		if startErr != nil {
+			return fmt.Errorf("clear buffer pool for %q: %v; and %v", name, err, startErr)
+		}
+		return fmt.Errorf("clear buffer pool for %q (service restarted warm): %w", name, err)
+	}
+	return runShell("start "+name, start)
 }
 
 // ReclaimGroup asks the kernel to reclaim idle memory from a tracked group

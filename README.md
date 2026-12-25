@@ -47,7 +47,7 @@ frozen or squeezed behind your back.
 
 ```sh
 cd frontend && npm install && npm run build && cd ..
-go build -tags webkit2_41 -o build/bin/stasis .
+go build -tags webkit2_41,desktop,production -o build/bin/stasis .
 ```
 
 Or with the Wails CLI: `wails build -tags webkit2_41`.

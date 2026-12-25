@@ -49,7 +49,7 @@ func main() {
 	reserveGB := flag.Float64("reserve-gb", 2.0, "keep at least this much total system RAM free; tracked processes get paused (largest first) if total usage climbs past (total RAM - this), to head off the Linux OOM killer")
 	flag.Parse()
 
-	if os.Geteuid() != 0 {
+	if os.Geteuid() != 0 && !generatingBindings {
 		fmt.Fprintln(os.Stderr, "stasis must run as root (SIGSTOP/SIGKILL on arbitrary PIDs requires it).")
 		fmt.Fprintln(os.Stderr, "Relaunch with: sudo -E ./stasis")
 		os.Exit(1)
@@ -58,8 +58,10 @@ func main() {
 	// First successful run installs a login autostart entry so the user
 	// doesn't need a separate setup step; a marker file makes this a
 	// no-op on every later run.
-	if err := autostart.EnsureInstalled(); err != nil {
-		fmt.Fprintln(os.Stderr, "autostart: not installed:", err)
+	if !generatingBindings {
+		if err := autostart.EnsureInstalled(); err != nil {
+			fmt.Fprintln(os.Stderr, "autostart: not installed:", err)
+		}
 	}
 
 	limitBytes := uint64(*limitGB * 1024 * 1024 * 1024)

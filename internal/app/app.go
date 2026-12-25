@@ -6,6 +6,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -28,6 +30,11 @@ import (
 const (
 	pollInterval  = 1 * time.Second
 	ignoreForTime = 5 * time.Minute
+
+	bytesPerGiB = 1024 * 1024 * 1024
+
+	defaultLimitGB   = 2.0
+	defaultReserveGB = 2.0
 )
 
 // defaultWatchedNames seeds the watched-name set on first run (no config
@@ -67,8 +74,12 @@ var defaultBufferPoolPaths = map[string]string{
 type App struct {
 	ctx         context.Context
 	tracker     *tracker.Tracker
-	limit       uint64
 	systemTotal uint64
+	journal     journal
+
+	limitsMu  sync.Mutex
+	limitGB   float64
+	reserveGB float64
 
 	// visible mirrors whether the window is currently shown. While hidden
 	// (the normal tray-resident state), per-tick UI events are skipped so
@@ -88,23 +99,83 @@ type App struct {
 	bufferPoolPaths map[string]string
 }
 
-// New creates an App with the given per-process memory threshold and
-// system-wide reserve, both in bytes. The system-wide ceiling is computed
-// as (total physical RAM - reserveBytes): tracked processes get paused,
-// largest first, if total system usage climbs past that, so the app can
-// arrest their growth before the kernel's OOM killer has to step in. If
+// New creates an App. limitGB and reserveGB are the thresholds given on the
+// command line, or nil if they weren't: the values saved from the UI apply
+// then, or the defaults. The system-wide ceiling is (total physical RAM -
+// reserve): watched processes that are still growing get paused once total
+// usage climbs past it, before the kernel's OOM killer has to step in. If
 // the system memory total can't be read, the system-wide check is simply
 // disabled (per-process limits still work).
-func New(limitBytes, reserveBytes uint64) *App {
-	t := tracker.New(limitBytes)
-	var total uint64
+func New(limitGB, reserveGB *float64) *App {
+	a := &App{watchedNames: make(map[string]bool), limitGB: defaultLimitGB, reserveGB: defaultReserveGB}
 	if stat, err := procutil.SystemMemory(); err == nil {
-		total = stat.Total
-		if reserveBytes < total {
-			t.SystemLimit = total - reserveBytes
-		}
+		a.systemTotal = stat.Total
 	}
-	return &App{tracker: t, limit: limitBytes, systemTotal: total, watchedNames: make(map[string]bool)}
+	if cfg, err := config.Load(); err == nil && a.checkLimits(cfg.LimitGB, cfg.ReserveGB) == nil {
+		a.limitGB, a.reserveGB = cfg.LimitGB, cfg.ReserveGB
+	}
+	if limitGB != nil {
+		a.limitGB = *limitGB
+	}
+	if reserveGB != nil {
+		a.reserveGB = *reserveGB
+	}
+	limit, system := a.limitBytes()
+	a.tracker = tracker.New(limit)
+	a.tracker.SetLimits(limit, system)
+	return a
+}
+
+// limitBytes converts the current limits to the tracker's per-process limit
+// and system-wide ceiling (0 = disabled), in bytes.
+func (a *App) limitBytes() (limit, system uint64) {
+	limit = uint64(a.limitGB * bytesPerGiB)
+	if reserve := uint64(a.reserveGB * bytesPerGiB); reserve < a.systemTotal {
+		system = a.systemTotal - reserve
+	}
+	return limit, system
+}
+
+// checkLimits rejects thresholds that would pause everything or nothing.
+func (a *App) checkLimits(limitGB, reserveGB float64) error {
+	// Written so that NaN fails too.
+	if !(limitGB >= 0.25 && limitGB <= 1024) {
+		return fmt.Errorf("the limit for one process must be at least 0.25 GiB")
+	}
+	if !(reserveGB >= 0.25) || (a.systemTotal > 0 && reserveGB*bytesPerGiB >= float64(a.systemTotal)) {
+		return fmt.Errorf("the memory to keep free must be at least 0.25 GiB and less than all of it")
+	}
+	return nil
+}
+
+// Limits is the current thresholds, for display.
+type Limits struct {
+	LimitGB     float64
+	ReserveGB   float64
+	SystemLimit uint64 // bytes; 0 = the system-wide check is disabled
+	SystemTotal uint64 // bytes
+}
+
+// GetLimits returns the current thresholds.
+func (a *App) GetLimits() Limits {
+	a.limitsMu.Lock()
+	defer a.limitsMu.Unlock()
+	_, system := a.limitBytes()
+	return Limits{LimitGB: a.limitGB, ReserveGB: a.reserveGB, SystemLimit: system, SystemTotal: a.systemTotal}
+}
+
+// SetLimits applies new thresholds immediately and saves them for later
+// runs. Command-line flags, when given, still win at the next start.
+func (a *App) SetLimits(limitGB, reserveGB float64) error {
+	if err := a.checkLimits(limitGB, reserveGB); err != nil {
+		return err
+	}
+	a.limitsMu.Lock()
+	defer a.limitsMu.Unlock()
+	a.limitGB, a.reserveGB = limitGB, reserveGB
+	a.tracker.SetLimits(a.limitBytes())
+	a.journal.add(false, "Set the limits: %g GiB for one process, %g GiB kept free.", limitGB, reserveGB)
+	return config.SaveLimits(limitGB, reserveGB)
 }
 
 // SetVisible records whether the window is currently shown. Called from
@@ -264,32 +335,41 @@ func (a *App) pollLoop() {
 			a.autoTrackWatched()
 		}
 		alerts, sysUsed := a.tracker.Refresh()
-		list := a.tracker.List()
-		tray.PushTracked(toTraySummaries(list))
+		tray.PushTracked(toTraySummaries(a.tracker.List()))
+		if sysUsed > 0 {
+			a.journal.sample(sysUsed)
+		}
+		a.journal.addAlerts(alerts)
 
 		// An alert means a process just got frozen and is waiting on a
 		// human decision — surface the window even if it was hidden in
-		// the tray, or the alert would sit unseen indefinitely. Done even
-		// when a.visible is set: that only means "not hidden to the tray",
-		// so the window may still be minimised or behind others.
+		// the tray, or it would sit unseen indefinitely. Done even when
+		// a.visible is set: that only means "not hidden to the tray", so
+		// the window may still be minimised or behind others.
 		if len(alerts) > 0 {
 			tray.PresentWindow(a.ctx)
 			a.visible.Store(true)
 		}
-		// Per-tick chart/table updates only matter while the window is
-		// visible; while hidden in the tray, skipping them keeps the
-		// webview from re-rendering charts nobody can see. Alerts are
-		// emitted unconditionally (the window was just shown above).
+		// Updates only matter while the window is visible; skipping them
+		// while hidden keeps the webview from rendering for nobody.
 		if a.visible.Load() {
-			runtime.EventsEmit(a.ctx, "tracker:update", list)
-			if sysUsed > 0 {
-				runtime.EventsEmit(a.ctx, "system:update", sysUsed)
-			}
-		}
-		for _, alert := range alerts {
-			runtime.EventsEmit(a.ctx, "tracker:alert", alert)
+			runtime.EventsEmit(a.ctx, "update", a.GetSnapshot())
 		}
 	}
+}
+
+// Snapshot is everything the frontend shows that changes over time, sent
+// as one event so each poll causes one render.
+type Snapshot struct {
+	Tracked []tracker.Tracked
+	History []uint64 // system memory in use, oldest first, one per poll
+	Events  []Event  // newest first
+}
+
+// GetSnapshot returns the current Snapshot, for the first render.
+func (a *App) GetSnapshot() Snapshot {
+	events, history := a.journal.snapshot()
+	return Snapshot{Tracked: a.tracker.List(), History: history, Events: events}
 }
 
 func toTraySummaries(list []tracker.Tracked) []tray.ProcSummary {
@@ -309,25 +389,77 @@ func (a *App) ListProcesses() ([]procutil.Info, error) {
 	}), err
 }
 
-// GetTracked returns a snapshot of currently tracked processes.
-func (a *App) GetTracked() []tracker.Tracked {
-	return a.tracker.List()
-}
-
-// Continue resumes a paused process and clears its paused state.
+// Continue resumes one paused process.
 func (a *App) Continue(pid int32) {
+	name := a.nameOf(pid)
 	a.tracker.Continue(pid)
+	a.journal.add(false, "Resumed %s (PID %d).", name, pid)
 }
 
-// Kill terminates a process and stops tracking it.
+// Kill terminates one process and stops tracking it.
 func (a *App) Kill(pid int32) {
+	name := a.nameOf(pid)
 	a.tracker.Kill(pid)
+	a.journal.add(false, "Killed %s (PID %d).", name, pid)
 }
 
-// IgnoreFor resumes a paused process and snoozes further alerts for it for
-// a fixed window, matching the TUI's hardcoded 5-minute ignore duration.
-func (a *App) IgnoreFor(pid int32) {
-	a.tracker.IgnoreFor(pid, ignoreForTime)
+// ResumeGroup resumes every paused process named name.
+func (a *App) ResumeGroup(name string) {
+	for _, t := range a.group(name) {
+		if t.Paused {
+			a.tracker.Continue(t.Info.PID)
+		}
+	}
+	a.journal.add(false, "Resumed %s.", name)
+}
+
+// SnoozeGroup resumes every process named name and suppresses pausing it
+// for a fixed window.
+func (a *App) SnoozeGroup(name string) {
+	for _, t := range a.group(name) {
+		a.tracker.IgnoreFor(t.Info.PID, ignoreForTime)
+	}
+	a.journal.add(false, "Snoozed %s for %d minutes.", name, int(ignoreForTime.Minutes()))
+}
+
+// KillGroup terminates every tracked process named name.
+func (a *App) KillGroup(name string) {
+	members := a.group(name)
+	for _, t := range members {
+		a.tracker.Kill(t.Info.PID)
+	}
+	if len(members) == 1 {
+		a.journal.add(false, "Killed %s.", name)
+	} else {
+		a.journal.add(false, "Killed %s (%d processes).", name, len(members))
+	}
+}
+
+// group returns the tracked processes named name (case-insensitively).
+func (a *App) group(name string) []tracker.Tracked {
+	return slices.DeleteFunc(a.tracker.List(), func(t tracker.Tracked) bool {
+		return !strings.EqualFold(t.Info.Name, name)
+	})
+}
+
+func (a *App) nameOf(pid int32) string {
+	for _, t := range a.tracker.List() {
+		if t.Info.PID == pid {
+			return t.Info.Name
+		}
+	}
+	return "a process"
+}
+
+// groupRSS reads the group's current combined RSS, in bytes.
+func (a *App) groupRSS(name string) uint64 {
+	var sum uint64
+	for _, t := range a.group(name) {
+		if rss, err := procutil.GetMemory(t.Info.PID); err == nil {
+			sum += rss
+		}
+	}
+	return sum
 }
 
 // CapMemoryGroupGB caps every currently-tracked process named name at a
@@ -337,13 +469,32 @@ func (a *App) IgnoreFor(pid int32) {
 // DB import, or a pile of editor windows) that shouldn't be paused
 // outright, just bounded as a group.
 func (a *App) CapMemoryGroupGB(name string, capGB float64) error {
-	return a.tracker.CapGroup(name, uint64(capGB*1024*1024*1024))
+	bytes, err := capBytes(capGB)
+	if err != nil {
+		return err
+	}
+	if err := a.tracker.CapGroup(name, bytes); err != nil {
+		return err
+	}
+	a.journal.add(false, "Capped %s at %g GiB.", name, capGB)
+	return nil
+}
+
+func capBytes(gb float64) (uint64, error) {
+	if !(gb >= 0.25 && gb <= 1024) { // also rejects NaN
+		return 0, fmt.Errorf("a memory cap must be at least 0.25 GiB")
+	}
+	return uint64(gb * bytesPerGiB), nil
 }
 
 // UncapMemoryGroup removes a group's cgroup memory cap, returning its
 // processes to plain threshold-based tracking.
 func (a *App) UncapMemoryGroup(name string) error {
-	return a.tracker.UncapGroup(name)
+	err := a.tracker.UncapGroup(name)
+	if err == nil {
+		a.journal.add(false, "Removed the cap on %s.", name)
+	}
+	return err
 }
 
 // GetRestartCommands returns a lowercased name -> display-command map for
@@ -374,6 +525,20 @@ func runShell(what, cmdStr string) error {
 // stop+start command pair; falls back to a legacy compound restart command.
 // Blocks until done.
 func (a *App) RestartService(name string) error {
+	err := a.restartService(name)
+	a.logRestart(name, "Restarted %s.", err)
+	return err
+}
+
+func (a *App) logRestart(name, done string, err error) {
+	if err != nil {
+		a.journal.add(false, "Restarting %s failed.", name)
+		return
+	}
+	a.journal.add(false, done, name)
+}
+
+func (a *App) restartService(name string) error {
 	lower := strings.ToLower(name)
 	stop, hasStop := a.stopCommands[lower]
 	start, hasStart := a.startCommands[lower]
@@ -415,6 +580,12 @@ func (a *App) GetBufferPoolPaths() map[string]string {
 // the file while the service is running gets silently overwritten — the
 // truncation only sticks if it happens after the stop completes.
 func (a *App) ColdRestart(name string) error {
+	err := a.coldRestart(name)
+	a.logRestart(name, "Restarted %s with an empty buffer pool.", err)
+	return err
+}
+
+func (a *App) coldRestart(name string) error {
 	lower := strings.ToLower(name)
 	path, ok := a.bufferPoolPaths[lower]
 	if !ok {
@@ -446,50 +617,49 @@ func (a *App) ColdRestart(name string) error {
 // (cold pages to swap, clean file pages dropped), returning RAM without
 // killing or pausing anything. Works on any tracked group; skips one in
 // import mode.
+//
+// The kernel reports EAGAIN whenever it frees less than asked, which is the
+// normal case, not a failure.
 func (a *App) ReclaimGroup(name string) error {
-	return a.tracker.ReclaimGroup(name)
+	before := a.groupRSS(name)
+	err := a.tracker.ReclaimGroup(name)
+	after := a.groupRSS(name)
+	if before > after && before-after >= bytesPerGiB/20 {
+		a.journal.add(false, "Reclaimed %s from %s.", gib(before-after), name)
+		return nil
+	}
+	if err == nil || errors.Is(err, syscall.EAGAIN) {
+		a.journal.add(false, "%s had no idle memory to reclaim.", name)
+		return nil
+	}
+	return err
 }
 
 // EnterImportMode protects name (full RAM, never paused/capped/killed) and
 // caps every other tracked group at othersCapGB each, so the kernel reclaims
 // their memory for a heavy job like a large DB import.
 func (a *App) EnterImportMode(name string, othersCapGB float64) error {
-	return a.tracker.EnterImportMode(name, uint64(othersCapGB*1024*1024*1024))
+	bytes, err := capBytes(othersCapGB)
+	if err != nil {
+		return err
+	}
+	if err := a.tracker.EnterImportMode(name, bytes); err != nil {
+		return err
+	}
+	a.journal.add(false, "Started import mode for %s; other apps capped at %g GiB.", name, othersCapGB)
+	return nil
 }
 
 // ExitImportMode ends import mode: restores the other groups and caps name at
 // normalCapGB, its normal off-import ceiling.
 func (a *App) ExitImportMode(name string, normalCapGB float64) error {
-	return a.tracker.ExitImportMode(name, uint64(normalCapGB*1024*1024*1024))
-}
-
-// GetLimitBytes returns the configured per-process memory threshold, in bytes.
-func (a *App) GetLimitBytes() uint64 {
-	return a.limit
-}
-
-// GetSystemLimitBytes returns the total-system-memory ceiling, in bytes
-// (0 if disabled, e.g. system memory total couldn't be read at startup).
-func (a *App) GetSystemLimitBytes() uint64 {
-	return a.tracker.SystemLimit
-}
-
-// GetSystemTotalBytes returns total physical RAM, in bytes, as detected at
-// startup.
-func (a *App) GetSystemTotalBytes() uint64 {
-	return a.systemTotal
-}
-
-// GetSystemUsedBytes returns current system-wide memory usage, in bytes.
-func (a *App) GetSystemUsedBytes() uint64 {
-	stat, err := procutil.SystemMemory()
+	bytes, err := capBytes(normalCapGB)
 	if err != nil {
-		return 0
+		return err
 	}
-	return stat.Used
-}
-
-// PollIntervalSeconds returns the poll interval, in seconds, for display.
-func (a *App) PollIntervalSeconds() float64 {
-	return pollInterval.Seconds()
+	if err := a.tracker.ExitImportMode(name, bytes); err != nil {
+		return err
+	}
+	a.journal.add(false, "Ended import mode; %s capped at %g GiB.", name, normalCapGB)
+	return nil
 }

@@ -1,9 +1,9 @@
 // Package config persists small bits of user configuration across
 // restarts. stasis runs as root, so state is split by trust level:
 //
-//   - The watched-name list lives in the login user's home
+//   - The watched-name list and limits live in the login user's home
 //     (~/.config/stasis/config.json, resolved via SUDO_USER). Harmless if
-//     tampered with — it only selects which processes get monitored.
+//     tampered with — they only select which processes get monitored and when.
 //   - Anything stasis *executes or writes as root* — service stop/start
 //     commands and buffer-pool file paths — comes only from compiled-in
 //     defaults overlaid by the root-owned system config
@@ -20,6 +20,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"sync"
 )
 
 // systemPath is the root-owned config file for privileged settings. Only
@@ -31,6 +32,11 @@ const systemPath = "/etc/stasis/config.json"
 // config, everything else from defaults + the system config.
 type Config struct {
 	WatchedNames []string `json:"watchedNames"`
+	// LimitGB / ReserveGB are the thresholds saved from the UI, in GiB, or 0
+	// if never saved. From the user config: like the watch list, they only
+	// affect when watched processes get paused.
+	LimitGB   float64 `json:"limitGB"`
+	ReserveGB float64 `json:"reserveGB"`
 	// StopCommands / StartCommands map a lowercased process name to shell
 	// commands that cleanly stop and start that service (e.g. "mysqld" ->
 	// "/opt/lampp/lampp stopmysql" / "... startmysql"). Names with both get
@@ -74,7 +80,7 @@ func userPath() (string, error) {
 	return filepath.Join(d, "config.json"), nil
 }
 
-// Load returns the merged config: WatchedNames from the user file,
+// Load returns the merged config: watch list and limits from the user file,
 // privileged fields from the system file. Either file being absent just
 // leaves its fields zero — first run has neither.
 func Load() (Config, error) {
@@ -83,9 +89,11 @@ func Load() (Config, error) {
 	if p, err := userPath(); err == nil {
 		var userCfg Config
 		if readJSON(p, &userCfg) == nil {
-			// Only the watch list is trusted from the user file; command
+			// Only the watch list and limits are trusted from the user file; command
 			// maps a pre-split config may still carry there are ignored.
 			cfg.WatchedNames = userCfg.WatchedNames
+			cfg.LimitGB = userCfg.LimitGB
+			cfg.ReserveGB = userCfg.ReserveGB
 		}
 	}
 
@@ -107,17 +115,51 @@ func readJSON(path string, into *Config) error {
 	return json.Unmarshal(data, into)
 }
 
-// SaveWatchedNames writes the watch list to the user config file, creating
-// the config directory if needed. Since stasis runs as root, newly created
-// files/dirs are chowned to the original login user (via SUDO_UID/SUDO_GID)
-// so they don't end up root-owned inside the user's own home directory.
-// Privileged fields are never written here — /etc/stasis/config.json is
-// edited by hand, as root, only.
+// userFile is everything stasis writes to the user config. Privileged fields
+// are never written there — /etc/stasis/config.json is edited by hand, as
+// root, only.
+type userFile struct {
+	WatchedNames []string `json:"watchedNames"`
+	LimitGB      float64  `json:"limitGB,omitempty"`
+	ReserveGB    float64  `json:"reserveGB,omitempty"`
+}
+
+// saveMu serializes updateUser's read-modify-write.
+var saveMu sync.Mutex
+
+// SaveWatchedNames writes the watch list to the user config file, keeping
+// the saved limits.
 func SaveWatchedNames(names []string) error {
+	return updateUser(func(f *userFile) { f.WatchedNames = names })
+}
+
+// SaveLimits writes the thresholds to the user config file, keeping the
+// saved watch list.
+func SaveLimits(limitGB, reserveGB float64) error {
+	return updateUser(func(f *userFile) { f.LimitGB, f.ReserveGB = limitGB, reserveGB })
+}
+
+// updateUser applies change to the user config file, creating it and its
+// directory if needed. Since stasis runs as root, newly created files/dirs
+// are chowned to the original login user (via SUDO_UID/SUDO_GID) so they
+// don't end up root-owned inside the user's own home directory.
+func updateUser(change func(*userFile)) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
 	d, err := userDir()
 	if err != nil {
 		return err
 	}
+	p, err := userPath()
+	if err != nil {
+		return err
+	}
+	var f userFile
+	if data, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(data, &f) // unreadable: start over, as Load does
+	}
+	change(&f)
+
 	dirExisted := true
 	if _, statErr := os.Stat(d); os.IsNotExist(statErr) {
 		dirExisted = false
@@ -125,13 +167,7 @@ func SaveWatchedNames(names []string) error {
 	if err := os.MkdirAll(d, 0755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(struct {
-		WatchedNames []string `json:"watchedNames"`
-	}{names}, "", "  ")
-	if err != nil {
-		return err
-	}
-	p, err := userPath()
+	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}

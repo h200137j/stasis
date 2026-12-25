@@ -45,9 +45,19 @@ func main() {
 		return
 	}
 
-	limitGB := flag.Float64("limit-gb", 2.0, "memory threshold in GiB before a tracked process is paused")
-	reserveGB := flag.Float64("reserve-gb", 2.0, "keep at least this much total system RAM free; tracked processes get paused (largest first) if total usage climbs past (total RAM - this), to head off the Linux OOM killer")
+	limitGB := flag.Float64("limit-gb", 2.0, "memory threshold in GiB before a tracked process is paused; overrides the limit saved in the app")
+	reserveGB := flag.Float64("reserve-gb", 2.0, "keep at least this much total system RAM free; tracked processes get paused (largest first) if total usage climbs past (total RAM - this), to head off the Linux OOM killer; overrides the value saved in the app")
 	flag.Parse()
+	// Flags left out are passed on as nil, so the limits saved in the app
+	// apply instead of the flags' defaults.
+	given := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if !given["limit-gb"] {
+		limitGB = nil
+	}
+	if !given["reserve-gb"] {
+		reserveGB = nil
+	}
 
 	if os.Geteuid() != 0 && !generatingBindings {
 		fmt.Fprintln(os.Stderr, "stasis must run as root (SIGSTOP/SIGKILL on arbitrary PIDs requires it).")
@@ -64,19 +74,17 @@ func main() {
 		}
 	}
 
-	limitBytes := uint64(*limitGB * 1024 * 1024 * 1024)
-	reserveBytes := uint64(*reserveGB * 1024 * 1024 * 1024)
-	a := app.New(limitBytes, reserveBytes)
+	a := app.New(limitGB, reserveGB)
 
 	err := wails.Run(&options.App{
 		Title:            "stasis",
 		Width:            1280,
 		Height:           1000,
-		MinWidth:         1024,
-		MinHeight:        820,
+		MinWidth:         720,
+		MinHeight:        560,
 		StartHidden:      true,
 		AssetServer:      &assetserver.Options{Assets: assets},
-		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
+		BackgroundColour: &options.RGBA{R: 223, G: 241, B: 247, A: 1},
 		OnStartup: func(ctx context.Context) {
 			quitOnSignal(ctx)
 			a.Startup(ctx)

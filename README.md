@@ -22,10 +22,10 @@ before the kernel's OOM killer picks a victim for you.
 - **Watch list** — pick process *names* (e.g. `mysqld`, `code`); every
   running instance is grouped and auto-tracked, including ones that
   restart under new PIDs. Persisted across runs.
-- **Per-process limit** (`--limit-gb`, default 2) — any single tracked
+- **Per-process limit** (default 2 GiB) — any single tracked
   process crossing it is `SIGSTOP`'d synchronously and an alert pops the
   window: resume, cap the group, snooze 5 min, or kill.
-- **System reserve** (`--reserve-gb`, default 2) — if total system usage
+- **System reserve** (default 2 GiB) — if total system usage
   climbs past (total RAM − reserve), tracked processes that are *actively
   growing* are paused to arrest the climb.
 - **Group caps** — cap a whole group's combined memory with one shared
@@ -59,8 +59,11 @@ must be started via `sudo` from your desktop session — the tray icon runs
 as your login user in a helper subprocess:
 
 ```sh
-sudo -E ./build/bin/stasis --limit-gb 2 --reserve-gb 2
+sudo -E ./build/bin/stasis
 ```
+
+Both limits are set under "Watch list and limits" and remembered.
+`--limit-gb` and `--reserve-gb` override the saved values for one run.
 
 The window starts hidden in the tray (unless the tray is unavailable, in
 which case it shows). Closing the window hides it; only the tray's Quit
@@ -77,7 +80,7 @@ login autostart entry automatically (packaged binary only, marker-gated).
 
 | File | Owner | Contents |
 | ---- | ----- | -------- |
-| `~/.config/stasis/config.json` | you | `watchedNames` — the watch list |
+| `~/.config/stasis/config.json` | you | `watchedNames` — the watch list; `limitGB`, `reserveGB` — the limits |
 | `/etc/stasis/config.json` | root | `stopCommands`, `startCommands`, `restartCommands` (legacy compound), `bufferPoolPaths` |
 
 Commands stasis executes as root are read **only** from compiled-in
@@ -97,4 +100,4 @@ command that stasis would run as root.
 | `internal/tray`      | Root ↔ unprivileged tray-helper subprocess over a unix socket        |
 | `internal/autostart` | Self-installing login autostart entry (packaged binary only)          |
 | `internal/config`    | Split user/system config persistence                                  |
-| `frontend/`          | React dashboard: gauges, timelines, per-group rows and actions        |
+| `frontend/`          | React UI: memory bar, paused-app prompts, per-app actions, watch list and limits        |

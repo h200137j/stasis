@@ -5,6 +5,7 @@
 package tracker
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -33,6 +34,9 @@ type Tracked struct {
 	// running a large import). Set by EnterImportMode, cleared by
 	// ExitImportMode. See tracker.EnterImportMode.
 	Protected bool
+	// PauseReason is why stasis last paused this process. Only meaningful
+	// while Paused.
+	PauseReason Reason
 	// prevRSS is the RSS observed on the previous Refresh, used to tell
 	// which processes are actively growing when the system-wide limit is
 	// crossed. Zero means "no baseline yet" (treated as growing, since an
@@ -112,11 +116,23 @@ type Tracker struct {
 	isSelf func(pid int32) bool
 }
 
+// ErrProtected is returned by ReclaimGroup for a group in import mode.
+var ErrProtected = errors.New("in import mode, so its memory can't be reclaimed")
+
 // New creates a Tracker with the given per-process memory threshold, in
 // bytes. SystemLimit defaults to 0 (disabled); set it directly to enable
 // the system-wide check.
 func New(limitBytes uint64) *Tracker {
 	return &Tracker{Limit: limitBytes, items: make(map[int32]*Tracked), groupCaps: make(map[string]uint64), isSelf: procutil.IsSelf}
+}
+
+// SetLimits changes both thresholds, in bytes, from the next Refresh on.
+// A systemLimit of 0 disables the system-wide check.
+func (t *Tracker) SetLimits(limit, systemLimit uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.Limit = limit
+	t.SystemLimit = systemLimit
 }
 
 // Add begins tracking a process. A no-op if it's already tracked. If its
@@ -259,6 +275,7 @@ func (t *Tracker) Refresh() ([]Alert, uint64) {
 		if rss > t.Limit {
 			_ = procutil.Pause(pid)
 			tr.Paused = true
+			tr.PauseReason = ReasonProcessLimit
 			alerts = append(alerts, Alert{PID: pid, Name: tr.Info.Name, Usage: rss, Limit: t.Limit, Reason: ReasonProcessLimit})
 		}
 	}
@@ -287,6 +304,7 @@ func (t *Tracker) enforceSystemLimit(now time.Time, used uint64) []Alert {
 		}
 		_ = procutil.Pause(tr.Info.PID)
 		tr.Paused = true
+		tr.PauseReason = ReasonSystemLimit
 		alerts = append(alerts, Alert{PID: tr.Info.PID, Name: tr.Info.Name, Usage: tr.Info.RSS, Limit: t.SystemLimit, Reason: ReasonSystemLimit})
 	}
 	return alerts
@@ -397,7 +415,7 @@ func (t *Tracker) ReclaimGroup(name string) error {
 	t.mu.Unlock() // reclaim can block on the kernel; don't hold up Refresh
 
 	if protected {
-		return fmt.Errorf("group %q is in import mode (protected); reclaim would thrash it", name)
+		return fmt.Errorf("%s: %w", name, ErrProtected)
 	}
 	if len(pids) == 0 || totalRSS == 0 {
 		return nil

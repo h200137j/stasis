@@ -8,6 +8,14 @@ import (
 	"stasis/internal/procutil"
 )
 
+// newForTest is New without the own-process guard: test targets are children
+// of the test binary.
+func newForTest(limit uint64) *Tracker {
+	tr := New(limit)
+	tr.isSelf = func(int32) bool { return false }
+	return tr
+}
+
 // spawnSleep starts a real child process (so procutil.GetMemory works on a
 // live PID) and registers cleanup that kills it. Returns its PID.
 func spawnSleep(t *testing.T) int32 {
@@ -33,8 +41,8 @@ func TestEnforceSystemLimitSkipsProtected(t *testing.T) {
 	protectedPID := spawnSleep(t)
 	otherPID := spawnSleep(t)
 
-	tr := New(1 << 62) // per-process limit effectively infinite
-	tr.SystemLimit = 1 // any real usage exceeds this → enforcer runs every Refresh
+	tr := newForTest(1 << 62) // per-process limit effectively infinite
+	tr.SystemLimit = 1        // any real usage exceeds this → enforcer runs every Refresh
 	tr.Add(procutil.Info{PID: protectedPID, Name: "mysqld"})
 	tr.Add(procutil.Info{PID: otherPID, Name: "chrome"})
 
@@ -67,7 +75,7 @@ func TestEnforceSystemLimitSparesNonGrowing(t *testing.T) {
 		t.Fatalf("GetMemory: %v", err)
 	}
 
-	tr := New(1 << 62)
+	tr := newForTest(1 << 62)
 	tr.SystemLimit = 1 // always under pressure
 	tr.Add(procutil.Info{PID: pid, Name: "chrome", RSS: rss})
 
@@ -86,7 +94,7 @@ func TestEnforceSystemLimitSparesNonGrowing(t *testing.T) {
 func TestContinueGraceSuppressesRepause(t *testing.T) {
 	pid := spawnSleep(t)
 
-	tr := New(1) // limit = 1 byte → always over the per-process limit
+	tr := newForTest(1) // limit = 1 byte → always over the per-process limit
 	tr.Add(procutil.Info{PID: pid, Name: "chrome"})
 
 	tr.Refresh() // pauses it
@@ -112,7 +120,7 @@ func TestContinueGraceSuppressesRepause(t *testing.T) {
 // and re-watching the name later would silently re-protect it.
 func TestRemoveByNameEndsImportMode(t *testing.T) {
 	pid := spawnSleep(t)
-	tr := New(1 << 62)
+	tr := newForTest(1 << 62)
 	tr.Add(procutil.Info{PID: pid, Name: "mysqld"})
 	if err := tr.EnterImportMode("mysqld", 1<<30); err != nil {
 		t.Fatalf("EnterImportMode: %v", err)
@@ -135,7 +143,7 @@ func TestRemoveByNameEndsImportMode(t *testing.T) {
 func TestRefreshSkipsProtectedPerProcess(t *testing.T) {
 	pid := spawnSleep(t)
 
-	tr := New(1) // limit = 1 byte → any process "exceeds" it
+	tr := newForTest(1) // limit = 1 byte → any process "exceeds" it
 	tr.Add(procutil.Info{PID: pid, Name: "mysqld"})
 	tr.mu.Lock()
 	tr.items[pid].Protected = true
@@ -161,7 +169,7 @@ func TestEnterExitImportModeProtection(t *testing.T) {
 	pid1 := spawnSleep(t)
 	pid2 := spawnSleep(t)
 
-	tr := New(1 << 62)
+	tr := newForTest(1 << 62)
 	tr.Add(procutil.Info{PID: pid1, Name: "mysqld"})
 	tr.Add(procutil.Info{PID: pid2, Name: "mysqld"})
 
@@ -213,7 +221,7 @@ func TestEnterExitImportModeProtection(t *testing.T) {
 // before any cgroup write, so they run unprivileged.
 func TestReclaimGroupGuards(t *testing.T) {
 	pid := spawnSleep(t)
-	tr := New(1 << 62)
+	tr := newForTest(1 << 62)
 	tr.Add(procutil.Info{PID: pid, Name: "mysqld"})
 	tr.mu.Lock()
 	tr.items[pid].Protected = true

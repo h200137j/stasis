@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,8 +133,12 @@ func (a *App) Startup(ctx context.Context) {
 		names = cfg.WatchedNames
 	}
 	a.namesMu.Lock()
+	self := strings.ToLower(procutil.SelfName())
 	for _, n := range names {
-		a.watchedNames[strings.ToLower(n)] = true
+		// Older configs may list stasis itself, which it refuses to track.
+		if n = strings.ToLower(n); n != self {
+			a.watchedNames[n] = true
+		}
 	}
 	a.namesMu.Unlock()
 
@@ -264,9 +269,11 @@ func (a *App) pollLoop() {
 
 		// An alert means a process just got frozen and is waiting on a
 		// human decision — surface the window even if it was hidden in
-		// the tray, or the alert would sit unseen indefinitely.
-		if len(alerts) > 0 && !a.visible.Load() {
-			runtime.WindowShow(a.ctx)
+		// the tray, or the alert would sit unseen indefinitely. Done even
+		// when a.visible is set: that only means "not hidden to the tray",
+		// so the window may still be minimised or behind others.
+		if len(alerts) > 0 {
+			tray.PresentWindow(a.ctx)
 			a.visible.Store(true)
 		}
 		// Per-tick chart/table updates only matter while the window is
@@ -293,9 +300,13 @@ func toTraySummaries(list []tracker.Tracked) []tray.ProcSummary {
 	return out
 }
 
-// ListProcesses returns every running process, heaviest-RSS first.
+// ListProcesses returns every running process except stasis's own (which
+// can't be tracked), heaviest-RSS first.
 func (a *App) ListProcesses() ([]procutil.Info, error) {
-	return procutil.ListProcesses()
+	infos, err := procutil.ListProcesses()
+	return slices.DeleteFunc(infos, func(i procutil.Info) bool {
+		return procutil.IsSelf(i.PID)
+	}), err
 }
 
 // GetTracked returns a snapshot of currently tracked processes.

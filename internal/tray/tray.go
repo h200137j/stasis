@@ -64,7 +64,8 @@ var (
 	quitRequested atomic.Bool
 )
 
-// WantsQuit reports whether the tray's Quit item was clicked. wails.Run's
+// WantsQuit reports whether a real quit was requested (the tray's Quit item
+// or a termination signal). wails.Run's
 // Quit() also routes through OnBeforeClose (same as a window-manager close
 // request), so OnBeforeClose needs this to tell "user clicked the tray's
 // Quit" (let it through) apart from "user clicked the window's own close
@@ -174,18 +175,31 @@ func handleConn(ctx context.Context, c net.Conn, onShow func()) {
 	for scanner.Scan() {
 		switch scanner.Text() {
 		case cmdShow:
-			wailsRuntime.WindowShow(ctx)
+			PresentWindow(ctx)
 			if onShow != nil {
 				onShow()
 			}
 		case cmdQuit:
-			quitRequested.Store(true)
-			wailsRuntime.Quit(ctx)
+			Quit(ctx)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		log.Println("tray: helper connection read error:", err)
 	}
+}
+
+// Quit exits the app for real, bypassing the hide-to-tray close behaviour.
+func Quit(ctx context.Context) {
+	quitRequested.Store(true)
+	wailsRuntime.Quit(ctx)
+}
+
+// PresentWindow shows the window and brings it to the front. WindowShow
+// alone only un-hides it; on Linux, Wails implements WindowUnminimise as
+// gtk_window_present, which also restores and raises it.
+func PresentWindow(ctx context.Context) {
+	wailsRuntime.WindowShow(ctx)
+	wailsRuntime.WindowUnminimise(ctx)
 }
 
 // PushTracked sends the current tracked-process list to the tray helper so

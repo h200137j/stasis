@@ -107,19 +107,26 @@ type Tracker struct {
 	// user manually capped alone.
 	importProtected   string
 	importCappedNames map[string]string
+	// isSelf is procutil.IsSelf, replaceable because tests track their own
+	// child processes.
+	isSelf func(pid int32) bool
 }
 
 // New creates a Tracker with the given per-process memory threshold, in
 // bytes. SystemLimit defaults to 0 (disabled); set it directly to enable
 // the system-wide check.
 func New(limitBytes uint64) *Tracker {
-	return &Tracker{Limit: limitBytes, items: make(map[int32]*Tracked), groupCaps: make(map[string]uint64)}
+	return &Tracker{Limit: limitBytes, items: make(map[int32]*Tracked), groupCaps: make(map[string]uint64), isSelf: procutil.IsSelf}
 }
 
 // Add begins tracking a process. A no-op if it's already tracked. If its
 // name already has a group memory cap active, it's immediately joined
-// into that shared cgroup too.
+// into that shared cgroup too. stasis's own processes are never tracked,
+// whatever the watch list says (see procutil.IsSelf).
 func (t *Tracker) Add(info procutil.Info) {
+	if t.isSelf(info.PID) {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.items[info.PID]; ok {

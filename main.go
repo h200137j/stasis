@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -19,6 +21,19 @@ import (
 
 //go:embed all:frontend/dist
 var assets embed.FS
+
+// quitOnSignal makes SIGTERM/SIGINT (logout, shutdown, kill) really quit.
+// Wails handles them too, but as a close request, which OnBeforeClose turns
+// into hide-to-tray — so stasis would linger until SIGKILLed, leaving every
+// process it had paused frozen.
+func quitOnSignal(ctx context.Context) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-ch
+		tray.Quit(ctx)
+	}()
+}
 
 func main() {
 	// The tray icon runs as an unprivileged helper subprocess (see
@@ -61,6 +76,7 @@ func main() {
 		AssetServer:      &assetserver.Options{Assets: assets},
 		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
 		OnStartup: func(ctx context.Context) {
+			quitOnSignal(ctx)
 			a.Startup(ctx)
 			trayRunning := tray.StartParent(ctx, func() { a.SetVisible(true) })
 			if !trayRunning {

@@ -56,6 +56,10 @@ var (
 
 	connMu sync.Mutex
 	conn   net.Conn
+	// lastPushed is the last preview line sent on conn, so an unchanged
+	// preview isn't re-sent (each one costs the helper several D-Bus
+	// signals). Reset on every new connection.
+	lastPushed string
 
 	quitRequested atomic.Bool
 )
@@ -155,6 +159,7 @@ func acceptLoop(ctx context.Context, l net.Listener, onShow func()) {
 func handleConn(ctx context.Context, c net.Conn, onShow func()) {
 	connMu.Lock()
 	conn = c
+	lastPushed = ""
 	connMu.Unlock()
 	defer func() {
 		connMu.Lock()
@@ -188,12 +193,6 @@ func handleConn(ctx context.Context, c net.Conn, onShow func()) {
 // entries are sent. A no-op if the tray is disabled or the helper isn't
 // connected yet.
 func PushTracked(items []ProcSummary) {
-	connMu.Lock()
-	c := conn
-	connMu.Unlock()
-	if c == nil {
-		return
-	}
 	if len(items) > MaxTrackedInMenu {
 		items = items[:MaxTrackedInMenu]
 	}
@@ -201,7 +200,17 @@ func PushTracked(items []ProcSummary) {
 	for i, it := range items {
 		entries[i] = it.Name + "," + strconv.FormatUint(it.RSS, 10)
 	}
-	fmt.Fprintln(c, cmdTracked+"\t"+strings.Join(entries, ";"))
+	line := cmdTracked + "\t" + strings.Join(entries, ";")
+
+	connMu.Lock()
+	c := conn
+	if c == nil || line == lastPushed {
+		connMu.Unlock()
+		return
+	}
+	lastPushed = line
+	connMu.Unlock()
+	fmt.Fprintln(c, line)
 }
 
 // Stop closes the helper socket and terminates the tray-helper subprocess.

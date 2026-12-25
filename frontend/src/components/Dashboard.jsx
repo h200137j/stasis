@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {
     CapMemoryGroupGB,
@@ -62,8 +62,7 @@ function promptImportNormalGB() {
 // unit stays visually subordinate. Uses tabular numerals (see CSS) to avoid
 // width jitter as digits change.
 function AnimatedBytes({bytes, className = ''}) {
-    const v = useCountUp(bytes);
-    const [num, unit] = humanize(v).split(' ');
+    const [num, unit] = useCountUp(bytes, humanize).split(' ');
     return (
         <span className={`bytes ${className}`}>
             <span className="bytes-num">{num}</span>
@@ -143,7 +142,9 @@ function groupStatus(items) {
     return {key: 'tracking', label: 'Live'};
 }
 
-function GroupRow({group, limit, index, expanded, onToggleExpand, history, pidHistory, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart, coldRestartable, onColdRestart}) {
+// Memoized: a system-memory update re-renders Dashboard without touching any
+// group, so rows only re-render when `group` itself is rebuilt by a poll.
+const GroupRow = memo(function GroupRow({group, limit, index, expanded, onToggleExpand, histories, onResume, onKill, onSnooze, onCapGroup, onUncapGroup, onEnterImport, onExitImport, onReclaim, restartable, onRestart, coldRestartable, onColdRestart}) {
     const st = groupStatus(group.items);
     const rss = group.totalRSS;
     const groupProtected = group.items.some(t => t.Protected);
@@ -158,7 +159,7 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, pidHi
     return (
         <div className="proc-group">
             <div className={`proc ${st.key === 'paused' ? 'is-paused' : ''}`} style={{animationDelay: `${60 + index * 45}ms`}}>
-                <div className="proc-id proc-id-group" onClick={onToggleExpand}>
+                <div className="proc-id proc-id-group" onClick={() => onToggleExpand(group.key)}>
                     <button className="icon-btn ghost chevron" title={expanded ? 'Collapse' : 'Expand'}>
                         <Chevron className={expanded ? 'rot90' : ''}/>
                     </button>
@@ -177,7 +178,7 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, pidHi
                 </div>
 
                 <div className="proc-spark">
-                    <Sparkline data={history} color={sparkColor} ceiling={effectiveLimit}/>
+                    <Sparkline data={group.history} color={sparkColor} ceiling={effectiveLimit}/>
                 </div>
 
                 <div className={`proc-status ${st.key}`}>{st.label}</div>
@@ -238,7 +239,7 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, pidHi
                             t={t}
                             index={i}
                             limit={limit}
-                            history={pidHistory(t.Info.PID)}
+                            history={histories.current[t.Info.PID] || NO_HISTORY}
                             onResume={onResume}
                             onKill={onKill}
                             onSnooze={onSnooze}
@@ -248,6 +249,56 @@ function GroupRow({group, limit, index, expanded, onToggleExpand, history, pidHi
             )}
         </div>
     );
+});
+
+const handleCapGroup = (name, currentBytes) => {
+    const gb = promptCapGB(currentBytes);
+    if (gb !== null) CapMemoryGroupGB(name, gb);
+};
+const handleEnterImport = (name) => {
+    const gb = promptImportOthersGB();
+    if (gb !== null) EnterImportMode(name, gb);
+};
+const handleExitImport = (name) => {
+    const gb = promptImportNormalGB();
+    if (gb !== null) ExitImportMode(name, gb);
+};
+// Reclaim errors are usually "reclaimed less than asked" (partial success),
+// not failure — the RSS drop shows on the next poll. Only surface the
+// protected-group refusal, which is a real "won't do it".
+const handleReclaim = (name) => {
+    ReclaimGroup(name).catch(err => {
+        const msg = String(err);
+        if (msg.includes('import mode')) window.alert(msg);
+    });
+};
+// Restart stops and starts the service — destructive (drops connections /
+// active work), so confirm first and surface any failure.
+const handleRestart = (name) => {
+    if (!window.confirm(`Restart "${name}"? This stops and starts the service — open connections and in-progress work will be dropped.`)) return;
+    RestartService(name).catch(err => window.alert(String(err)));
+};
+// Cold restart stops the service, truncates the buffer-pool dump while
+// it's down (truncating while it runs gets overwritten by the shutdown
+// dump), then starts it — destructive like a restart, so confirm.
+const handleColdRestart = (name) => {
+    if (!window.confirm(`Cold-restart "${name}"? This stops the service, clears its buffer-pool dump, and starts it again — it will come back up cold, and open connections / in-progress work will be dropped.`)) return;
+    ColdRestart(name).catch(err => window.alert(String(err)));
+};
+
+const HISTORY_LEN = 40; // samples kept per process
+const NO_HISTORY = [];
+
+// groupHistory sums its members' histories, aligned on the latest sample.
+function groupHistory(items, histories) {
+    const arrays = items.map(t => histories[t.Info.PID] || NO_HISTORY);
+    const len = arrays.reduce((m, a) => Math.max(m, a.length), 0);
+    const out = new Array(len).fill(0);
+    for (const a of arrays) {
+        const offset = len - a.length;
+        for (let i = 0; i < a.length; i++) out[offset + i] += a[i];
+    }
+    return out;
 }
 
 export default function Dashboard({onAddMore}) {
@@ -261,14 +312,13 @@ export default function Dashboard({onAddMore}) {
     const [restartCmds, setRestartCmds] = useState({}); // lowercased name -> command
     const [bufferPoolPaths, setBufferPoolPaths] = useState({}); // lowercased name -> dump file path
     const procHistory = useRef({}); // pid -> number[]
-    const [, forceTick] = useState(0);
     const [expanded, setExpanded] = useState(new Set());
-    const toggleExpand = (key) => setExpanded(prev => {
+    const toggleExpand = useCallback((key) => setExpanded(prev => {
         const next = new Set(prev);
         if (next.has(key)) next.delete(key);
         else next.add(key);
         return next;
-    });
+    }), []);
 
     useEffect(() => {
         GetTracked().then(applyTracked);
@@ -284,18 +334,17 @@ export default function Dashboard({onAddMore}) {
         });
 
         function applyTracked(list) {
-            setTracked(list);
             const h = procHistory.current;
             const live = new Set();
             for (const t of list) {
                 live.add(t.Info.PID);
                 const arr = h[t.Info.PID] || [];
                 arr.push(t.Info.RSS);
-                if (arr.length > 40) arr.shift();
+                if (arr.length > HISTORY_LEN) arr.shift();
                 h[t.Info.PID] = arr;
             }
             for (const pid of Object.keys(h)) if (!live.has(Number(pid))) delete h[pid];
-            forceTick(n => n + 1);
+            setTracked(list); // re-renders; histories above are read from the ref
         }
 
         const unsubTracked = EventsOn('tracker:update', applyTracked);
@@ -313,41 +362,6 @@ export default function Dashboard({onAddMore}) {
         };
     }, []);
 
-    const handleCapGroup = (name, currentBytes) => {
-        const gb = promptCapGB(currentBytes);
-        if (gb !== null) CapMemoryGroupGB(name, gb);
-    };
-    const handleUncapGroup = (name) => UncapMemoryGroup(name);
-    const handleEnterImport = (name) => {
-        const gb = promptImportOthersGB();
-        if (gb !== null) EnterImportMode(name, gb);
-    };
-    const handleExitImport = (name) => {
-        const gb = promptImportNormalGB();
-        if (gb !== null) ExitImportMode(name, gb);
-    };
-    // Reclaim errors are usually "reclaimed less than asked" (partial success),
-    // not failure — the RSS drop shows on the next poll. Only surface the
-    // protected-group refusal, which is a real "won't do it".
-    const handleReclaim = (name) => {
-        ReclaimGroup(name).catch(err => {
-            const msg = String(err);
-            if (msg.includes('import mode')) window.alert(msg);
-        });
-    };
-    // Restart stops and starts the service — destructive (drops connections /
-    // active work), so confirm first and surface any failure.
-    const handleRestart = (name) => {
-        if (!window.confirm(`Restart "${name}"? This stops and starts the service — open connections and in-progress work will be dropped.`)) return;
-        RestartService(name).catch(err => window.alert(String(err)));
-    };
-    // Cold restart stops the service, truncates the buffer-pool dump while
-    // it's down (truncating while it runs gets overwritten by the shutdown
-    // dump), then starts it — destructive like a restart, so confirm.
-    const handleColdRestart = (name) => {
-        if (!window.confirm(`Cold-restart "${name}"? This stops the service, clears its buffer-pool dump, and starts it again — it will come back up cold, and open connections / in-progress work will be dropped.`)) return;
-        ColdRestart(name).catch(err => window.alert(String(err)));
-    };
     const pausedCount = tracked.filter(t => t.Paused).length;
     const headroom = sysLimit > 0 ? Math.max(0, sysLimit - sysUsed) : (sysTotal > 0 ? Math.max(0, sysTotal - sysUsed) : 0);
 
@@ -367,26 +381,14 @@ export default function Dashboard({onAddMore}) {
         const byName = new Map();
         for (const t of tracked) {
             const key = t.Info.Name.toLowerCase();
-            const g = byName.get(key) || {name: t.Info.Name, totalRSS: 0, items: []};
+            let g = byName.get(key);
+            if (!g) byName.set(key, g = {key, name: t.Info.Name, totalRSS: 0, items: []});
             g.totalRSS += t.Info.RSS;
             g.items.push(t);
-            byName.set(key, g);
         }
+        for (const g of byName.values()) g.history = groupHistory(g.items, procHistory.current);
         return Array.from(byName.values()).sort((a, b) => b.totalRSS - a.totalRSS);
     }, [tracked]);
-
-    const groupHistory = (group) => {
-        const h = procHistory.current;
-        const arrays = group.items.map(t => h[t.Info.PID] || []);
-        const len = Math.max(0, ...arrays.map(a => a.length));
-        const out = [];
-        for (let i = 0; i < len; i++) {
-            let sum = 0;
-            for (const a of arrays) sum += a[a.length - len + i] || 0;
-            out.push(sum);
-        }
-        return out;
-    };
 
     return (
         <div className="dashboard">
@@ -503,7 +505,7 @@ export default function Dashboard({onAddMore}) {
                             <span>Process</span><span>Memory / limit</span><span>Trend</span><span>Status</span><span/>
                         </div>
                         {groups.map((g, i) => {
-                            const key = g.name.toLowerCase();
+                            const {key} = g;
                             return (
                                 <GroupRow
                                     key={key}
@@ -511,14 +513,13 @@ export default function Dashboard({onAddMore}) {
                                     index={i}
                                     limit={limit}
                                     expanded={expanded.has(key)}
-                                    onToggleExpand={() => toggleExpand(key)}
-                                    history={groupHistory(g)}
-                                    pidHistory={(pid) => procHistory.current[pid] || []}
+                                    onToggleExpand={toggleExpand}
+                                    histories={procHistory}
                                     onResume={Continue}
                                     onKill={Kill}
                                     onSnooze={IgnoreFor}
                                     onCapGroup={handleCapGroup}
-                                    onUncapGroup={handleUncapGroup}
+                                    onUncapGroup={UncapMemoryGroup}
                                     onEnterImport={handleEnterImport}
                                     onExitImport={handleExitImport}
                                     onReclaim={handleReclaim}

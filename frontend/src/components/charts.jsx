@@ -1,5 +1,5 @@
-import {useEffect, useRef} from 'react';
-import {useMeasure} from '../hooks';
+import {memo, useRef} from 'react';
+import {useArcSweep, useMeasure} from '../hooks';
 
 const TAU = Math.PI * 2;
 
@@ -29,19 +29,7 @@ export function Gauge({value, max, ceiling = 0, size = 190, stroke = 14, unit, s
     const fillPath = describeArc(cx, cy, r, START, START + SWEEP);
 
     const arcLen = SWEEP * r;
-    const dashRef = useRef(null);
-    useEffect(() => {
-        // Animate the visible fraction via strokeDasharray for a sweep-in.
-        const el = dashRef.current;
-        if (!el) return;
-        el.style.strokeDasharray = `${arcLen}`;
-        el.style.strokeDashoffset = `${arcLen}`;
-        // next frame -> transition to target
-        const id = requestAnimationFrame(() => {
-            el.style.strokeDashoffset = `${arcLen * (1 - frac)}`;
-        });
-        return () => cancelAnimationFrame(id);
-    }, [frac, arcLen]);
+    const dashRef = useArcSweep(arcLen, frac);
 
     const tone = frac >= 0.9 ? 'danger' : frac >= 0.75 ? 'warn' : 'ok';
     const gradId = `gauge-${tone}`;
@@ -104,17 +92,7 @@ export function Donut({value, max, size = 148, stroke = 14, center, sub}) {
     const r = (size - stroke) / 2 - 1;
     const circ = TAU * r;
     const frac = max > 0 ? Math.min(1, value / max) : 0;
-    const dashRef = useRef(null);
-    useEffect(() => {
-        const el = dashRef.current;
-        if (!el) return;
-        el.style.strokeDasharray = `${circ}`;
-        el.style.strokeDashoffset = `${circ}`;
-        const id = requestAnimationFrame(() => {
-            el.style.strokeDashoffset = `${circ * (1 - frac)}`;
-        });
-        return () => cancelAnimationFrame(id);
-    }, [frac, circ]);
+    const dashRef = useArcSweep(circ, frac);
 
     return (
         <div className="donut" style={{width: size, height: size}}>
@@ -167,7 +145,7 @@ function smooth(pts) {
 
 // AreaChart renders a live time series as a smooth gradient-filled area with
 // a glowing top line and a pulsing head dot at the latest sample.
-export function AreaChart({data, ceiling = 0, max = 0, height = 150, color = '#22d3ee'}) {
+export const AreaChart = memo(function AreaChart({data, ceiling = 0, max = 0, height = 150, color = '#22d3ee'}) {
     const [ref, {width}] = useMeasure();
     const pad = {t: 12, r: 4, b: 6, l: 4};
     const w = Math.max(0, width - pad.l - pad.r);
@@ -225,7 +203,7 @@ export function AreaChart({data, ceiling = 0, max = 0, height = 150, color = '#2
             )}
         </div>
     );
-}
+});
 
 // Sparkline is a compact line chart (no fill, no axes) for per-row history.
 export function Sparkline({data, width = 90, height = 30, color = '#6366f1', ceiling = 0}) {

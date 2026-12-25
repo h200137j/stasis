@@ -56,11 +56,12 @@ func RunHelper(sockPath string) {
 		// the parent going away (app quit some other way), in which case
 		// we should tear down our own tray icon too.
 		go func() {
+			shown := make([]string, len(preview))
 			scanner := bufio.NewScanner(sock)
 			for scanner.Scan() {
 				line := scanner.Text()
 				if rest, ok := strings.CutPrefix(line, cmdTracked+"\t"); ok {
-					applyPreview(preview, rest)
+					applyPreview(preview, shown, rest)
 				}
 			}
 			systray.Quit()
@@ -72,30 +73,43 @@ func RunHelper(sockPath string) {
 
 // applyPreview updates the preview menu items from a "name,rss;name,rss"
 // line pushed by the parent, showing only entries with data and hiding the
-// rest.
-func applyPreview(items []*systray.MenuItem, line string) {
-	var entries []string
-	if line != "" {
-		entries = strings.Split(line, ";")
-	}
+// rest. shown holds each item's current title ("" when hidden) and is
+// updated in place; items that didn't change are skipped, since every
+// SetTitle/Show/Hide makes the desktop re-fetch the menu over D-Bus.
+func applyPreview(items []*systray.MenuItem, shown []string, line string) {
+	entries := strings.Split(line, ";")
 	for i, item := range items {
-		if i >= len(entries) {
-			item.Hide()
+		title := ""
+		if i < len(entries) {
+			title = previewTitle(entries[i])
+		}
+		if title == shown[i] {
 			continue
 		}
-		parts := strings.SplitN(entries[i], ",", 2)
-		if len(parts) != 2 {
+		switch {
+		case title == "":
 			item.Hide()
-			continue
+		case shown[i] == "":
+			item.SetTitle(title)
+			item.Show()
+		default:
+			item.SetTitle(title)
 		}
-		rss, err := strconv.ParseUint(parts[1], 10, 64)
-		if err != nil {
-			item.Hide()
-			continue
-		}
-		item.SetTitle(parts[0] + " — " + humanize(rss))
-		item.Show()
+		shown[i] = title
 	}
+}
+
+// previewTitle renders one "name,rss" entry, or "" if it's malformed.
+func previewTitle(entry string) string {
+	name, rssStr, ok := strings.Cut(entry, ",")
+	if !ok {
+		return ""
+	}
+	rss, err := strconv.ParseUint(rssStr, 10, 64)
+	if err != nil {
+		return ""
+	}
+	return name + " — " + humanize(rss)
 }
 
 func humanize(bytes uint64) string {

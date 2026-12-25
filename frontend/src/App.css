@@ -262,8 +262,6 @@
     border-radius: var(--r);
     padding: 18px;
     box-shadow: var(--shadow);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
 }
 
 .card-title {
